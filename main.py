@@ -27,9 +27,12 @@ DEFAULT_CONFIG = {
     "bg_level": 1,                 # 背景深淺等級，對應 BG_ALPHAS
     "offset": 0.0,                 # 時間偏移（秒），正值 = 歌詞提早出現
     "locked": False,               # 鎖定 = 滑鼠穿透
+    "karaoke": True,               # 卡拉 OK 逐字變色
+    "hl_color": 0,                 # 變色顏色，對應 HL_COLORS
 }
 BG_ALPHAS = [1, 90, 160, 220]      # 0 級用 alpha=1：肉眼看不見，但仍可以被滑鼠點到拖曳
 BG_NAMES = ["全透明", "淡", "中", "深"]
+HL_COLORS = [("青", "#5FD8FF"), ("粉", "#FF7EB9"), ("金", "#FFD25E"), ("綠", "#7CF0A0")]
 FONT_FAMILIES = ["Microsoft JhengHei UI", "Microsoft JhengHei", "Yu Gothic UI",
                  "Meiryo", "Segoe UI", "Noto Sans CJK TC", "sans-serif"]
 
@@ -83,6 +86,7 @@ class LyricsWindow(QWidget):
         self.track_key = ""
         self.lyrics: Lyrics | None = None
         self.cur_text, self.next_text = "", ""
+        self.sung = None               # 卡拉 OK：目前這句已唱到第幾個字（None = 不變色）
         self.opacity, self.target_opacity = 0.0, 0.0
         self._drag_from: QPoint | None = None
 
@@ -137,10 +141,10 @@ class LyricsWindow(QWidget):
             self.loader.request(np)
 
         if np is None:
-            cur, nxt = "", ""
+            cur, nxt, sung = "", "", None
             self.target_opacity = 0.0             # 沒有媒體 → 淡出
         else:
-            cur, nxt = self.compute_lines(np)
+            cur, nxt, sung = self.compute_lines(np)
             self.target_opacity = 1.0 if np.playing else 0.45   # 暫停 → 變淡
 
         # 淡入淡出
@@ -155,34 +159,41 @@ class LyricsWindow(QWidget):
         elif self.opacity <= 0 and self.isVisible():
             self.hide()
 
-        if (cur, nxt) != (self.cur_text, self.next_text):
-            self.cur_text, self.next_text = cur, nxt
+        # 文字變了、或變色進度前進超過 0.02 個字才重畫，暫停時不會一直重畫
+        moved = (sung is None) != (self.sung is None) or (
+            sung is not None and abs(sung - self.sung) > 0.02)
+        if (cur, nxt) != (self.cur_text, self.next_text) or moved:
+            self.cur_text, self.next_text, self.sung = cur, nxt, sung
             self.update()
 
-    def compute_lines(self, np: NowPlaying) -> tuple[str, str]:
+    def compute_lines(self, np: NowPlaying) -> tuple[str, str, float | None]:
+        """回傳 (大字, 小字, 大字已唱到第幾個字；None 表示不變色)"""
         title = f"♪ {np.title}" + (f" — {np.artist}" if np.artist else "")
         ly = self.lyrics
         if ly is None:
-            return title, "搜尋歌詞中…"
+            return title, "搜尋歌詞中…", None
         if not ly.synced:
             hint = {"error": "歌詞查詢失敗（網路？）"}.get(
                 ly.source, "僅有純文字歌詞" if ly.plain else "找不到同步歌詞")
-            return title, hint
+            return title, hint, None
         t = np.position + self.cfg["offset"]
         i = ly.index_at(t)
         cur = ly.lines[i][1] if i >= 0 else title
+        sung = ly.sung_chars(i, t) if (self.cfg["karaoke"] and i >= 0) else None
         # 這句有附帶翻譯 / 拼音（同時間戳的第二行）→ 小字改顯示翻譯
         main_line, _, sub = cur.partition("\n")
         sub = "\n".join(x for x in sub.split("\n") if x and x != main_line)
+        if not main_line:
+            sung = None                # 空白行（間奏）顯示 ♪，不變色
         if sub:
-            return main_line, sub.replace("\n", " / ")
+            return main_line, sub.replace("\n", " / "), sung
         # 否則小字顯示下一句（跳過空白行，只取主歌詞）
         nxt = ""
         for _, txt in ly.lines[i + 1:]:
             if txt:
                 nxt = txt.split("\n", 1)[0]
                 break
-        return (main_line or "♪"), nxt
+        return (main_line or "♪"), nxt, sung
 
     def on_lyrics_loaded(self, key: str, ly: Lyrics):
         if key == self.track_key:      # 避免舊歌的結果蓋掉新歌
@@ -205,12 +216,14 @@ class LyricsWindow(QWidget):
         pad = 20
         cur_h = fs * 1.5
         self._draw_text(p, self.cur_text or "", QRectF(pad, 8, r.width() - 2 * pad, cur_h),
-                        fs, True, QColor(255, 255, 255))
+                        fs, True, QColor(255, 255, 255),
+                        sung=self.sung, hl=QColor(HL_COLORS[self.cfg["hl_color"] % len(HL_COLORS)][1]))
         self._draw_text(p, self.next_text or "",
                         QRectF(pad, 8 + cur_h, r.width() - 2 * pad, fs * 0.6 * 1.5),
                         fs * 0.6, False, QColor(255, 255, 255, 150))
 
-    def _draw_text(self, p: QPainter, text: str, box: QRectF, size: float, bold: bool, color: QColor):
+    def _draw_text(self, p: QPainter, text: str, box: QRectF, size: float, bold: bool,
+                   color: QColor, sung: float | None = None, hl: QColor | None = None):
         if not text:
             return
         font = self.font_for(size, bold)
@@ -232,6 +245,18 @@ class LyricsWindow(QWidget):
         p.setPen(Qt.NoPen)
         p.setBrush(color)
         p.drawPath(path)
+
+        # 卡拉 OK：已唱的部分用顏色蓋上去（用裁切矩形，邊界落在字的中間也能平滑推進）
+        if sung is not None and hl is not None and sung > 0:
+            k = min(int(sung), len(text))
+            hx = fm.horizontalAdvance(text[:k])
+            if k < len(text):
+                hx += fm.horizontalAdvance(text[k]) * (sung - k)
+            p.save()
+            p.setClipRect(QRectF(x - 4, box.y(), hx + 4, box.height()))
+            p.setBrush(hl)
+            p.drawPath(path)
+            p.restore()
 
     # ------------------------------------------------------------------ 拖曳
     def mousePressEvent(self, e):
@@ -270,6 +295,9 @@ class LyricsWindow(QWidget):
         act(f"字體放大（目前 {c['font_size']}）", lambda: self.change_font(+2))
         act("字體縮小", lambda: self.change_font(-2))
         act(f"背景：{BG_NAMES[c['bg_level'] % len(BG_NAMES)]}（點擊切換）", self.cycle_bg)
+        act("卡拉 OK 逐字變色", lambda on: self.set_cfg("karaoke", bool(on)), checked=c["karaoke"])
+        act(f"變色顏色：{HL_COLORS[c['hl_color'] % len(HL_COLORS)][0]}（點擊切換）",
+            lambda: self.set_cfg("hl_color", (c["hl_color"] + 1) % len(HL_COLORS)))
         m.addSeparator()
         act(f"歌詞提早 0.5 秒（偏移 {c['offset']:+.1f}s）", lambda: self.change_offset(+0.5))
         act("歌詞延後 0.5 秒", lambda: self.change_offset(-0.5))
@@ -286,6 +314,12 @@ class LyricsWindow(QWidget):
         self.cfg["x"], self.cfg["y"] = self.x(), self.y()
         self._apply_geometry()
         save_config(self.cfg)
+        self.update()
+
+    def set_cfg(self, key: str, value):
+        self.cfg[key] = value
+        save_config(self.cfg)
+        self.sung = -1.0               # 強制下一格重畫
         self.update()
 
     def cycle_bg(self):

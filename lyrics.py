@@ -96,11 +96,28 @@ def _norm(s: str) -> str:
 _TS = re.compile(r"\[(\d+):(\d{1,2}(?:[.:]\d{1,3})?)\]")
 
 
+_WORD_TS = re.compile(r"<(\d+):(\d{1,2}(?:[.:]\d{1,3})?)>")   # 增強型 LRC 的逐字時間 <mm:ss.xx>
+
+
+def _weight(text: str) -> float:
+    """估計一句要唱多久用的「字重」：中日韓文字 1、拉丁字母 0.3、空白與標點 0"""
+    w = 0.0
+    for ch in text:
+        o = ord(ch)
+        if 0x3040 <= o <= 0x9FFF or 0xAC00 <= o <= 0xD7AF or 0xF900 <= o <= 0xFAFF:
+            w += 1.0
+        elif ch.isalnum():
+            w += 0.3
+    return w
+
+
 @dataclass
 class Lyrics:
     lines: list[tuple[float, str]] = field(default_factory=list)  # [(秒數, 文字)]，已排序
     plain: str = ""          # 只有純文字歌詞時使用
     source: str = ""         # 除錯用：從哪裡找到的
+    # 逐字時間（增強型 LRC 才有）：與 lines 一一對應，每行是 [(秒數, 第幾個字開始)]
+    marks: list[list[tuple[float, int]]] = field(default_factory=list)
 
     @property
     def synced(self) -> bool:
@@ -111,8 +128,57 @@ class Lyrics:
         times = [x[0] for x in self.lines]
         return bisect.bisect_right(times, t) - 1
 
+    def line_end(self, i: int) -> float:
+        """推算第 i 句「唱完」的時間"""
+        start, text = self.lines[i]
+        main = text.split("\n", 1)[0]
+        gap = (self.lines[i + 1][0] - start) if i + 1 < len(self.lines) else 8.0
+        # 依字數估計演唱時間；兩句間隔很長（間奏）時才不會填得太慢
+        est = 0.45 * _weight(main) + 1.2
+        # 預留一點空檔，讓整句變滿色後停留一下再換句
+        return start + max(0.3, min(gap * 0.92, est))
 
-def parse_lrc(text: str) -> list[tuple[float, str]]:
+    def sung_chars(self, i: int, t: float) -> float:
+        """
+        卡拉 OK 進度：第 i 句（主歌詞）在時間 t 已唱到第幾個字（可為小數）。
+        有逐字時間就照標記內插，否則依整句時間平均推進。
+        """
+        if not (0 <= i < len(self.lines)):
+            return 0.0
+        start, text = self.lines[i]
+        n = len(text.split("\n", 1)[0])
+        if n == 0 or t <= start:
+            return 0.0
+        pts = [(start, 0)]
+        if i < len(self.marks):
+            pts += [(ts, c) for ts, c in self.marks[i] if ts >= start]
+        last_t, last_c = pts[-1]
+        if last_c < n:                       # 最後一段補上「唱完」的時間點
+            pts.append((max(self.line_end(i), last_t + 0.3), n))
+        for (t0, c0), (t1, c1) in zip(pts, pts[1:]):
+            if t < t1:
+                return c0 + (c1 - c0) * (t - t0) / max(1e-6, t1 - t0)
+        return float(n)
+
+
+def _split_words(lyric: str, offset: float) -> tuple[str, list[tuple[float, int]]]:
+    """把「<00:01.00>夢<00:01.40>なら」拆成純文字與 [(秒數, 字的位置)]"""
+    text, marks, pos = "", [], 0
+    for m in _WORD_TS.finditer(lyric):
+        text += lyric[pos:m.start()]
+        sec = int(m.group(1)) * 60 + float(m.group(2).replace(":", ".")) - offset
+        marks.append((max(0.0, sec), len(text)))
+        pos = m.end()
+    text += lyric[pos:]
+    # 去掉前後空白時，標記位置也要跟著平移
+    lead = len(text) - len(text.lstrip())
+    text = text.strip()
+    marks = [(ts, min(len(text), max(0, c - lead))) for ts, c in marks]
+    return text, marks
+
+
+def parse_lrc_full(text: str) -> tuple[list[tuple[float, str]], list[list[tuple[float, int]]]]:
+    """解析 LRC，回傳 (每行 [(秒數, 文字)], 每行的逐字時間)"""
     offset = 0.0
     m = re.search(r"\[offset:\s*([+-]?\d+)\]", text, re.I)
     if m:
@@ -122,19 +188,31 @@ def parse_lrc(text: str) -> list[tuple[float, str]]:
         stamps = _TS.findall(line)
         if not stamps:
             continue                         # [ar:] [ti:] 之類的資訊標籤略過
-        lyric = _TS.sub("", line).strip()
+        lyric, marks = _split_words(_TS.sub("", line), offset)
         for mm, ss in stamps:
             sec = int(mm) * 60 + float(ss.replace(":", "."))
-            out.append((max(0.0, sec - offset), lyric))
+            out.append((max(0.0, sec - offset), lyric, marks))
     out.sort(key=lambda x: x[0])      # 穩定排序：同時間的行維持原順序
     # 同一個時間戳有多行（例如原文 + 羅馬拼音 / 翻譯）→ 合併成一句，用換行分隔
-    merged: list[tuple[float, str]] = []
-    for sec, lyric in out:
-        if merged and abs(merged[-1][0] - sec) < 0.01 and merged[-1][1] and lyric:
-            merged[-1] = (merged[-1][0], merged[-1][1] + "\n" + lyric)
+    # 逐字時間只保留第一行（主歌詞）的
+    lines: list[tuple[float, str]] = []
+    marks_all: list[list[tuple[float, int]]] = []
+    for sec, lyric, marks in out:
+        if lines and abs(lines[-1][0] - sec) < 0.01 and lines[-1][1] and lyric:
+            lines[-1] = (lines[-1][0], lines[-1][1] + "\n" + lyric)
         else:
-            merged.append((sec, lyric))
-    return merged
+            lines.append((sec, lyric))
+            marks_all.append(marks)
+    return lines, marks_all
+
+
+def parse_lrc(text: str) -> list[tuple[float, str]]:
+    return parse_lrc_full(text)[0]
+
+
+def lyrics_from_lrc(text: str, plain: str = "", source: str = "") -> Lyrics:
+    lines, marks = parse_lrc_full(text)
+    return Lyrics(lines=lines, plain=plain, source=source, marks=marks)
 
 
 # ---------------------------------------------------------------------------
@@ -184,8 +262,7 @@ class LyricsProvider:
 
     @staticmethod
     def _to_lyrics(rec: dict, source: str) -> Lyrics:
-        return Lyrics(lines=parse_lrc(rec.get("synced") or ""),
-                      plain=rec.get("plain") or "", source=source)
+        return lyrics_from_lrc(rec.get("synced") or "", rec.get("plain") or "", source)
 
     def _req(self, path: str, params: dict):
         """回傳 JSON；404 回傳 None；其他錯誤丟出例外"""
