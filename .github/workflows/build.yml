@@ -74,7 +74,9 @@ jobs:
                          "Qt6OpenGL*.dll","Qt6Svg*.dll","Qt6VirtualKeyboard*.dll") {
             Get-ChildItem $q -Filter $p -File -ErrorAction SilentlyContinue | Remove-Item
           }
-          Remove-Item "$q\translations" -Recurse -Force -ErrorAction SilentlyContinue
+          # 翻譯檔只保留繁體中文的 Qt 基本翻譯（調色盤等內建對話框用）
+          Get-ChildItem "$q\translations" -File -ErrorAction SilentlyContinue |
+            Where-Object Name -notlike "qtbase_zh_TW*" | Remove-Item
           foreach ($d in "imageformats","iconengines","generic","networkinformation","tls",
                          "platforminputcontexts","qmltooling") {
             Remove-Item "$q\plugins\$d" -Recurse -Force -ErrorAction SilentlyContinue

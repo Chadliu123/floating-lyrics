@@ -11,14 +11,15 @@ import os
 import sys
 import threading
 
-from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QLibraryInfo, QObject, QPoint, QRectF, Qt, QTimer, QTranslator, Signal
 from PySide6.QtGui import (QAction, QColor, QFont, QFontMetricsF, QIcon, QPainter,
                            QPainterPath, QPen, QPixmap)
-from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
+from PySide6.QtWidgets import QApplication, QColorDialog, QMenu, QSystemTrayIcon, QWidget
 
-import romaji
 import re
 import time
+
+import romaji
 
 from lyrics import Lyrics, LyricsProvider, app_dir, clean_title, data_dir
 from media_info import MediaWatcher, NowPlaying
@@ -32,7 +33,9 @@ DEFAULT_CONFIG = {
     "offset": 0.0,                 # 時間偏移（秒），正值 = 歌詞提早出現
     "locked": False,               # 鎖定 = 滑鼠穿透
     "karaoke": True,               # 卡拉 OK 逐字變色
-    "hl_color": 0,                 # 變色顏色，對應 HL_COLORS
+    "hl_color": 0,                 # （舊版）變色顏色的預設編號，新版改用 hl_rgb
+    "hl_rgb": "",                  # 卡拉 OK 變色顏色 #RRGGBB（空白 = 依 hl_color 的預設色）
+    "text_color": "#FFFFFF",       # 歌詞文字顏色 #RRGGBB
     "romaji": True,                # 日文歌詞加註羅馬拼音
     "fit_bg": True,                # 背景貼合文字寬度（False = 固定為視窗寬度）
     "song_info": 1,                # 歌名列：0 不顯示、1 換歌時顯示幾秒、2 一直顯示
@@ -42,7 +45,12 @@ BG_NAMES = ["全透明", "淡", "中", "深"]
 SONG_INFO_MODES = ["不顯示", "換歌時", "一直顯示"]
 SONG_INFO_SECONDS = 6.0            # 「換歌時」模式顯示幾秒（最後 1 秒淡出）
 PAD_X, PAD_Y = 22, 8               # 背景框內的左右、上下留白
-HL_COLORS = [("青", "#5FD8FF"), ("粉", "#FF7EB9"), ("金", "#FFD25E"), ("綠", "#7CF0A0")]
+HL_COLORS = [("青", "#5FD8FF"), ("粉", "#FF7EB9"), ("金", "#FFD25E"), ("綠", "#7CF0A0"),
+             ("橘", "#FF9F5A"), ("紫", "#B79CFF")]
+TEXT_COLORS = [("白", "#FFFFFF"), ("米白", "#FFF4D6"), ("淡粉", "#FFD6E6"), ("淡藍", "#D3ECFF"),
+               ("淡綠", "#D8F7DF"), ("黑", "#1E1E1E")]
+WIDTH_PRESETS = [600, 800, 1000, 1200, 1600]
+_HEX = re.compile(r"#[0-9A-Fa-f]{6}")
 FONT_FAMILIES = ["Microsoft JhengHei UI", "Microsoft JhengHei", "Yu Gothic UI",
                  "Meiryo", "Segoe UI", "Noto Sans CJK TC", "sans-serif"]
 
@@ -59,13 +67,15 @@ def _sanitize(data) -> dict:
     """只接受本程式認得、型別也正確的欄位，其他一律忽略"""
     cfg = dict(DEFAULT_CONFIG)
     if not isinstance(data, dict):
-        return cfg
+        data = {}                                   # 沒有設定檔：一樣走完下面的補值與檢查
     for k, default in DEFAULT_CONFIG.items():
         v = data.get(k)
         if k in ("x", "y"):
             ok = v is None or (isinstance(v, int) and not isinstance(v, bool))
         elif isinstance(default, bool):
             ok = isinstance(v, bool)
+        elif isinstance(default, str):              # 顏色：只接受 #RRGGBB
+            ok = isinstance(v, str) and (v == "" or bool(_HEX.fullmatch(v)))
         elif isinstance(default, int):
             ok = isinstance(v, int) and not isinstance(v, bool)
         else:
@@ -78,6 +88,10 @@ def _sanitize(data) -> dict:
     cfg["offset"] = max(-30.0, min(30.0, float(cfg["offset"])))
     cfg["bg_level"] %= len(BG_ALPHAS)
     cfg["hl_color"] %= len(HL_COLORS)
+    if not cfg["hl_rgb"]:                           # 舊版設定：把預設編號換成顏色
+        cfg["hl_rgb"] = HL_COLORS[cfg["hl_color"]][1]
+    if not cfg["text_color"]:
+        cfg["text_color"] = DEFAULT_CONFIG["text_color"]
     cfg["song_info"] %= len(SONG_INFO_MODES)
     for k in ("x", "y"):
         if cfg[k] is not None and abs(cfg[k]) > 100_000:
@@ -294,7 +308,8 @@ class LyricsWindow(QWidget):
     def _apply_geometry(self):
         h = int(self._max_height() + 2)
         self.resize(self.cfg["width"], h)
-        self.box = QRectF()            # 大小改變後，背景框直接跳到新位置
+        self._update_box_target()      # 大小改變後，背景框直接跳到新位置
+        self.box = QRectF(self.box_target)
         if self.cfg["x"] is None:
             scr = QApplication.primaryScreen().availableGeometry()
             self.move(scr.center().x() - self.width() // 2, scr.bottom() - h - 60)
@@ -430,20 +445,26 @@ class LyricsWindow(QWidget):
 
         w = r.width() - 2 * PAD_X      # 文字可用寬度（太長會自動縮小）
         y = self.box.y() + PAD_Y
-        hl = QColor(HL_COLORS[self.cfg["hl_color"] % len(HL_COLORS)][1])
+        hl = QColor(self.cfg["hl_rgb"])
+        base = QColor(self.cfg["text_color"])
+
+        def col(alpha: int) -> QColor:
+            c = QColor(base)
+            c.setAlpha(alpha)
+            return c
         for kind, size, hh, text in self._rows():
             box = QRectF(PAD_X, y, w, hh)
             if kind == "info":                           # 歌名：最小字、淡色
-                self._draw_text(p, text, box, size, False, QColor(255, 255, 255, int(170 * self.info_alpha)))
+                self._draw_text(p, text, box, size, False, col(int(170 * self.info_alpha)))
             elif kind == "cur":                          # 目前這句：大字、卡拉 OK 變色
-                self._draw_text(p, text, box, size, True, QColor(255, 255, 255), sung=self.sung, hl=hl)
+                self._draw_text(p, text, box, size, True, col(255), sung=self.sung, hl=hl)
             elif kind == "roma":                         # 羅馬拼音：依大字的進度等比例變色
                 sung = None
                 if self.sung is not None and self.cur_text:
                     sung = len(text) * min(1.0, self.sung / len(self.cur_text))
-                self._draw_text(p, text, box, size, False, QColor(255, 255, 255, 215), sung=sung, hl=hl)
+                self._draw_text(p, text, box, size, False, col(215), sung=sung, hl=hl)
             else:                                        # 下一句 / 翻譯：小字、淡色
-                self._draw_text(p, text, box, size, False, QColor(255, 255, 255, 150))
+                self._draw_text(p, text, box, size, False, col(150))
             y += hh
 
     def _draw_text(self, p: QPainter, text: str, box: QRectF, size: float, bold: bool,
@@ -463,7 +484,10 @@ class LyricsWindow(QWidget):
         path = QPainterPath()
         path.addText(x, y, font, text)
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor(0, 0, 0, min(200, color.alpha())), max(2.0, size / 9),
+        # 描邊顏色跟著文字深淺自動切換：淺色字配黑邊、深色字配白邊
+        edge = QColor(0, 0, 0) if color.lightnessF() > 0.45 else QColor(255, 255, 255)
+        edge.setAlpha(min(200, color.alpha()))
+        p.setPen(QPen(edge, max(2.0, size / 9),
                       Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.drawPath(path)
         p.setPen(Qt.NoPen)
@@ -520,8 +544,9 @@ class LyricsWindow(QWidget):
         act("字體縮小", lambda: self.change_font(-2))
         act(f"背景：{BG_NAMES[c['bg_level'] % len(BG_NAMES)]}（點擊切換）", self.cycle_bg)
         act("卡拉 OK 逐字變色", lambda on: self.set_cfg("karaoke", bool(on)), checked=c["karaoke"])
-        act(f"變色顏色：{HL_COLORS[c['hl_color'] % len(HL_COLORS)][0]}（點擊切換）",
-            lambda: self.set_cfg("hl_color", (c["hl_color"] + 1) % len(HL_COLORS)))
+        self._color_menu(m, "變色顏色", "hl_rgb", HL_COLORS)
+        self._color_menu(m, "文字顏色", "text_color", TEXT_COLORS)
+        self._width_menu(m)
         act("背景貼合文字寬度", lambda on: self.set_cfg("fit_bg", bool(on)), checked=c["fit_bg"])
         act(f"顯示歌名：{SONG_INFO_MODES[c['song_info']]}（點擊切換）", self.cycle_song_info)
         act("日文加註羅馬拼音" + ("（無法使用）" if not romaji.available() else
@@ -541,6 +566,49 @@ class LyricsWindow(QWidget):
         m.addSeparator()
         act("結束", QApplication.quit)
         return m
+
+    def _color_menu(self, m: QMenu, title: str, key: str, presets):
+        """顏色子選單：預設色（顯示色塊）+ 自訂"""
+        cur = self.cfg[key].upper()
+        names = {h.upper(): n for n, h in presets}
+        sub = m.addMenu(f"{title}：{names.get(cur, '自訂')}")
+        for name, hexv in presets:
+            sw = QPixmap(14, 14)
+            sw.fill(QColor(hexv))
+            a = sub.addAction(QIcon(sw), name)
+            a.setCheckable(True)
+            a.setChecked(hexv.upper() == cur)
+            a.triggered.connect(lambda _=False, v=hexv: self.set_cfg(key, v))
+        sub.addSeparator()
+        a = sub.addAction("自訂…")
+        a.triggered.connect(lambda: self.pick_color(key, title))
+
+    def pick_color(self, key: str, title: str):
+        c = QColorDialog.getColor(QColor(self.cfg[key]), None, f"懸浮歌詞 — {title}")
+        if c.isValid():
+            self.set_cfg(key, c.name().upper())
+
+    def _width_menu(self, m: QMenu):
+        sub = m.addMenu(f"視窗寬度：{self.cfg['width']}")
+        for w in WIDTH_PRESETS:
+            a = sub.addAction(f"{w}")
+            a.setCheckable(True)
+            a.setChecked(w == self.cfg["width"])
+            a.triggered.connect(lambda _=False, v=w: self.set_width(v))
+        sub.addSeparator()
+        sub.addAction("加寬 100").triggered.connect(lambda: self.set_width(self.cfg["width"] + 100))
+        sub.addAction("縮窄 100").triggered.connect(lambda: self.set_width(self.cfg["width"] - 100))
+
+    def set_width(self, w: int):
+        """改變視窗（最大）寬度，以視窗中心為基準，位置不會跳"""
+        scr = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        w = max(300, min(scr.width(), int(w)))
+        center = self.x() + self.width() / 2
+        self.cfg["width"] = w
+        self.cfg["x"], self.cfg["y"] = int(center - w / 2), self.y()
+        self._apply_geometry()
+        save_config(self.cfg)
+        self.update()
 
     def change_font(self, d: int):
         self.cfg["font_size"] = max(12, min(96, self.cfg["font_size"] + d))
@@ -672,6 +740,9 @@ def selftest() -> int:
     else:
         ok = False
         lines.append(f"Romaji FAIL: {r!r} ({romaji._error})")
+    tr = QTranslator()
+    lines.append(f"Translation zh_TW loaded: "
+                 f"{tr.load('qtbase_zh_TW', QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath))}")
     try:   # 快捷鍵只記錄結果：CI 機器的桌面環境不一定允許註冊，不列入成敗
         hk = GlobalHotkey()
         lines.append(f"Hotkey Ctrl+Alt+L registered: {hk.ok}")
@@ -711,6 +782,10 @@ def main():
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
+    # Qt 內建對話框（例如調色盤）顯示繁體中文
+    translator = QTranslator(app)
+    if translator.load("qtbase_zh_TW", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
+        app.installTranslator(translator)
     app.setQuitOnLastWindowClosed(False)    # 視窗隱藏時不要自動結束
 
     try:
