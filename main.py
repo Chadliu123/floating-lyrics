@@ -14,12 +14,15 @@ import threading
 from PySide6.QtCore import QLibraryInfo, QObject, QPoint, QRectF, Qt, QTimer, QTranslator, Signal
 from PySide6.QtGui import (QAction, QColor, QFont, QFontMetricsF, QIcon, QPainter,
                            QPainterPath, QPen, QPixmap)
-from PySide6.QtWidgets import QApplication, QColorDialog, QMenu, QSystemTrayIcon, QWidget
+from PySide6.QtWidgets import (QApplication, QColorDialog, QLabel, QMenu, QMessageBox, QProgressDialog,
+                               QSystemTrayIcon, QWidget)
 
 import re
 import time
 
 import autostart
+import build_info
+import updater
 import romaji
 
 from lyrics import Lyrics, LyricsProvider, app_dir, clean_title, data_dir
@@ -217,6 +220,7 @@ class LyricsWindow(QWidget):
         self.loader = LyricsLoader(want_romaji=lambda: self.cfg["romaji"])
         self.loader.loaded.connect(self.on_lyrics_loaded)
         self.loader.notice.connect(self.notify)
+        self.updates = UpdateController(self)
 
         self.track_key = ""
         self.lyrics: Lyrics | None = None
@@ -577,6 +581,9 @@ class LyricsWindow(QWidget):
         act("開啟設定資料夾",
             lambda: os.startfile(data_dir()) if hasattr(os, "startfile") else None)  # nosec B606
         m.addSeparator()
+        act("檢查更新…", self.updates.check)
+        act(f"關於懸浮歌詞（{version_text()}）", self.show_about)
+        m.addSeparator()
         act("結束", QApplication.quit)
         return m
 
@@ -695,6 +702,19 @@ class LyricsWindow(QWidget):
         self._picker.raise_()
         self._picker.activateWindow()
 
+    def show_about(self):
+        commit = f"（commit {build_info.COMMIT[:7]}）" if build_info.COMMIT else ""
+        date = f"<br>建置日期：{build_info.BUILD_DATE}" if build_info.BUILD_DATE else ""
+        url = f"https://github.com/{updater.REPO}"
+        box = _top_box(QMessageBox.Information, "關於懸浮歌詞",
+                       f"<h3>懸浮歌詞 FloatingLyrics</h3>"
+                       f"版本：{version_text()}{commit}{date}<br>"
+                       f"作者：Chadliu123<br>"
+                       f"專案網址：<a href='{url}'>{url}</a><br><br>"
+                       f"授權：MIT License；第三方元件授權見程式資料夾的 licenses<br>"
+                       f"歌詞來源：<a href='https://lrclib.net'>LRCLIB</a>（社群歌詞資料庫）")
+        box.exec()
+
     def toggle_autostart(self, on: bool):
         try:
             autostart.set_enabled(bool(on))
@@ -746,6 +766,138 @@ class LyricsWindow(QWidget):
     def _refresh_tray_menu(self):
         self._tray_menu.clear()
         self.build_menu(self._tray_menu)
+
+
+def version_text() -> str:
+    return "開發版" if build_info.VERSION == "dev" else f"v{build_info.VERSION}"
+
+
+def _top_box(icon, title: str, text: str, buttons=QMessageBox.Ok) -> QMessageBox:
+    """永遠置頂的訊息框（不然會被置頂的歌詞視窗蓋住）"""
+    box = QMessageBox(icon, f"懸浮歌詞 — {title}", text, buttons)
+    box.setWindowFlags(box.windowFlags() | Qt.WindowStaysOnTopHint)
+    box.setTextFormat(Qt.RichText)
+    label = box.findChild(QLabel, "qt_msgbox_label")
+    if label is not None:                   # 讓訊息裡的網址可以點開
+        label.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        label.setOpenExternalLinks(True)
+        label.setMinimumWidth(380)
+    return box
+
+
+class UpdateController(QObject):
+    """右鍵選單「檢查更新」：查版本 → 詢問 → 下載（進度條）→ 交給新版完成更新"""
+    checked = Signal(object, str)        # (版本資訊 dict 或 None, 錯誤訊息)
+    progress = Signal(int, int)          # (已下載, 總大小)
+    ready = Signal(str, str)             # (新版資料夾, 錯誤訊息)
+
+    def __init__(self, win: "LyricsWindow"):
+        super().__init__(win)
+        self.win = win
+        self.busy = False
+        self._cancel = False
+        self.dialog: QProgressDialog | None = None
+        self.checked.connect(self._on_checked)
+        self.progress.connect(self._on_progress)
+        self.ready.connect(self._on_ready)
+
+    def check(self):
+        if self.busy:
+            return
+        self.busy = True
+        self.win.notify("正在檢查更新…", 1500)
+
+        def work():
+            try:
+                self.checked.emit(updater.check(), "")
+            except updater.UpdateError as e:
+                self.checked.emit(None, str(e))
+            except Exception as e:      # 任何意外都不能讓程式掛掉
+                self.checked.emit(None, f"檢查更新失敗：{e!r}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_checked(self, info, err: str):
+        if err:
+            self.busy = False
+            _top_box(QMessageBox.Warning, "檢查更新", err).exec()
+            return
+        cur = version_text()
+        if not updater.is_newer(info["version"], build_info.VERSION) and build_info.VERSION != "dev":
+            self.busy = False
+            _top_box(QMessageBox.Information, "檢查更新",
+                     f"目前已是最新版本（{cur}）。").exec()
+            return
+        size = f"{info['size'] / 1024 / 1024:.1f} MB" if info["size"] else ""
+        head = (f"有新版本：<b>v{info['version']}</b>（{info['date']}）<br>"
+                f"目前版本：{cur}<br><br>")
+        if not updater.frozen():
+            self.busy = False
+            _top_box(QMessageBox.Information, "檢查更新",
+                     head + "目前是從原始碼執行，請用 <code>git pull</code> 更新，"
+                     f"或到 <a href='{info['page']}'>發布頁面</a> 下載 exe 版。").exec()
+            return
+        if not updater.can_write(updater.install_dir()):
+            self.busy = False
+            _top_box(QMessageBox.Warning, "檢查更新",
+                     head + "程式所在的資料夾沒有寫入權限（例如放在 Program Files），無法自動更新。<br>"
+                     f"請到 <a href='{info['page']}'>發布頁面</a> 手動下載，"
+                     "或把程式資料夾搬到「文件」等一般資料夾。").exec()
+            return
+        box = _top_box(QMessageBox.Question, "檢查更新",
+                       head + f"要現在下載並更新嗎？（約 {size}）<br>"
+                       "更新完成後程式會自動重新開啟，設定與歌詞快取都會保留。",
+                       QMessageBox.Yes | QMessageBox.No)
+        box.button(QMessageBox.Yes).setText("下載並更新")
+        box.button(QMessageBox.No).setText("稍後")
+        if box.exec() != QMessageBox.Yes:
+            self.busy = False
+            return
+        self._start_download(info)
+
+    def _start_download(self, info: dict):
+        self._cancel = False
+        dlg = QProgressDialog(f"正在下載 v{info['version']}…", "取消", 0, 100)
+        dlg.setWindowTitle("懸浮歌詞 — 更新")
+        dlg.setWindowFlags(dlg.windowFlags() | Qt.WindowStaysOnTopHint)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.canceled.connect(lambda: setattr(self, "_cancel", True))
+        dlg.show()
+        self.dialog = dlg
+
+        def work():
+            try:
+                z = updater.download(info, lambda d, t: self.progress.emit(d, t), lambda: self._cancel)
+                self.ready.emit(updater.extract(z), "")
+            except updater.UpdateError as e:
+                self.ready.emit("", str(e))
+            except Exception as e:
+                self.ready.emit("", f"更新失敗：{e!r}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_progress(self, done: int, total: int):
+        if self.dialog is not None:
+            self.dialog.setValue(int(done * 100 / total) if total else 0)
+            self.dialog.setLabelText(f"正在下載… {done / 1024 / 1024:.1f}"
+                                     + (f" / {total / 1024 / 1024:.1f} MB" if total else " MB"))
+
+    def _on_ready(self, new_dir: str, err: str):
+        if self.dialog is not None:
+            self.dialog.close()
+            self.dialog = None
+        self.busy = False
+        if err:
+            if err != "已取消下載":
+                _top_box(QMessageBox.Warning, "更新", err).exec()
+            return
+        try:
+            updater.launch_finisher(new_dir)
+        except OSError as e:
+            _top_box(QMessageBox.Warning, "更新", f"無法啟動新版：{e}").exec()
+            return
+        save_config(self.win.cfg)
+        QApplication.quit()             # 舊程式結束後，新版會把檔案複製過來並重新開啟
 
 
 def selftest() -> int:
@@ -812,6 +964,12 @@ def selftest() -> int:
         except OSError as e:
             ok = False
             lines.append(f"Autostart FAIL: {e!r}")
+    lines.append(f"Version: {build_info.VERSION} {build_info.COMMIT[:7]} {build_info.BUILD_DATE}")
+    try:   # 更新檢查只記錄結果：發布可能正在進行中
+        info = updater.check()
+        lines.append(f"Update check OK: latest v{info['version']} size={info['size']}")
+    except Exception as e:
+        lines.append(f"Update check: {e}")
     tr = QTranslator()
     lines.append(f"Translation zh_TW loaded: "
                  f"{tr.load('qtbase_zh_TW', QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath))}")
@@ -845,6 +1003,9 @@ def already_running() -> bool:
 def main():
     if "--selftest" in sys.argv:
         sys.exit(selftest())
+    if len(sys.argv) >= 4 and sys.argv[1] == "--finish-update":
+        # 自動更新的最後一步（由新版 exe 執行）：不開視窗，複製完檔案就重新開啟程式
+        sys.exit(updater.finish_update(sys.argv[2], int(sys.argv[3])))
     if already_running():
         import ctypes
         ctypes.windll.user32.MessageBoxW(None, "懸浮歌詞已經在執行中了。\n請看工作列右下角的 ♪ 圖示。",
@@ -875,6 +1036,10 @@ def main():
     hotkey.triggered.connect(win.toggle_lock)
     if sys.platform == "win32" and not hotkey.ok:
         win.notify("快捷鍵 Ctrl+Alt+L 被其他程式佔用，請改用雙擊系統匣圖示來鎖定／解鎖", 4000)
+    if "--updated" in sys.argv:
+        win.notify(f"已更新到 {version_text()}", 4000)
+    if updater.frozen():
+        QTimer.singleShot(15000, updater.cleanup)   # 清掉上次更新留下的暫存檔
     app.aboutToQuit.connect(hotkey.unregister)
     app.aboutToQuit.connect(watcher.stop)
     app.aboutToQuit.connect(lambda: save_config(win.cfg))

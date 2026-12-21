@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # 版本號：主版本.次版本.第幾次打包（自動遞增）；程式的「檢查更新」靠它比較新舊
+  APP_VERSION: "1.1.${{ github.run_number }}"
+
 jobs:
   build:
     runs-on: windows-latest
@@ -45,6 +49,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "pip-audit 發現有已知漏洞的套件" }
 
       # 「資料夾版」打包（exe + _internal 資料夾）：比單一 exe 啟動快，也不會每次解壓到暫存資料夾
+      - name: 寫入版本資訊
+        run: |
+          $date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd")
+          @(
+            '"""由 GitHub Actions 自動產生"""'
+            "VERSION = `"$env:APP_VERSION`""
+            "COMMIT = `"$env:GITHUB_SHA`""
+            "BUILD_DATE = `"$date`""
+          ) | Set-Content -Encoding utf8 build_info.py
+          Get-Content build_info.py
+
       - name: 打包
         shell: pwsh
         run: |
@@ -136,8 +151,8 @@ jobs:
           SHA256=$(cat sha256.txt | tr -d '\r\n')
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest FloatingLyrics-windows.zip \
-            --title "最新版 FloatingLyrics" \
-            --notes "由 GitHub Actions 自動打包（commit ${COMMIT}）
+            --title "懸浮歌詞 v${APP_VERSION}" \
+            --notes "版本 v${APP_VERSION}，由 GitHub Actions 自動打包（commit ${COMMIT}）
 
           **FloatingLyrics-windows.zip 的 SHA-256：**
           \`${SHA256}\`
