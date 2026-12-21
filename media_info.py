@@ -101,32 +101,55 @@ def _import_manager():
         return Manager
 
 
+_last_aumid = ""     # 上一次選中的播放器，用來避免在幾個播放器之間跳來跳去
+
+
 def _pick_session(manager):
-    """多個媒體來源時：YouTube Music 優先 → 名稱含 music → 系統目前 session"""
+    """
+    多個媒體來源時怎麼選：
+      1. 正在播放的優先（YouTube Music → 名稱含 music → 上次選的 → 其他）
+      2. 都沒在播放：沿用上次選的播放器（暫停時歌詞停在原本那首）
+      3. 否則用系統目前的 session，再不然用 YouTube / music 優先
+    """
+    global _last_aumid
     try:
         sessions = list(manager.get_sessions())
     except Exception:
         sessions = []
 
-    def score(s) -> int:
-        aumid = (s.source_app_user_model_id or "").lower()
+    def aumid(s) -> str:
         try:
-            playing = int(s.get_playback_info().playback_status) == STATUS_PLAYING
+            return (s.source_app_user_model_id or "").lower()
         except Exception:
-            playing = False
-        sc = 0
-        if "youtube" in aumid:
-            sc += 20
-        elif "music" in aumid:
-            sc += 10
-        if playing:
-            sc += 5
+            return ""
+
+    def playing(s) -> bool:
+        try:
+            return int(s.get_playback_info().playback_status) == STATUS_PLAYING
+        except Exception:
+            return False
+
+    def score(s) -> int:
+        a = aumid(s)
+        sc = 20 if "youtube" in a else 10 if "music" in a else 0
+        if _last_aumid and a == _last_aumid:
+            sc += 1                         # 同分時沿用上次的
         return sc
 
-    best = max(sessions, key=score, default=None)
-    if best is not None and score(best) >= 10:
-        return best
-    return manager.get_current_session() or best
+    active = [s for s in sessions if playing(s)]
+    best = max(active, key=score, default=None)
+    if best is None and _last_aumid:
+        best = next((s for s in sessions if aumid(s) == _last_aumid), None)
+    if best is None:
+        try:
+            best = manager.get_current_session()
+        except Exception:
+            best = None
+    if best is None:
+        best = max(sessions, key=score, default=None)
+    if best is not None:
+        _last_aumid = aumid(best)
+    return best
 
 
 async def read_smtc(manager) -> RawSnapshot | None:
