@@ -6,6 +6,28 @@
 - 歌詞來源：[LRCLIB](https://lrclib.net)（免費、免金鑰）
 - 介面：PySide6
 
+**[⬇ 下載最新版（Windows）](https://github.com/Chadliu123/floating-lyrics/releases/tag/latest)**
+
+## 畫面
+
+![卡拉 OK 逐字變色、日文羅馬拼音、換歌時顯示歌名](docs/demo.gif)
+
+卡拉 OK 逐字變色、日文自動加註羅馬拼音，換歌時上方會短暫顯示歌名。背景框會貼合文字長短自動縮放。
+
+| 中文歌、米白字＋粉色變色 | 全透明背景、深色字（自動白色描邊） |
+|---|---|
+| ![中文歌](docs/style-chinese.png) | ![全透明背景](docs/style-transparent.png) |
+
+<details>
+<summary>右鍵選單（點擊展開）</summary>
+
+![右鍵選單](docs/menu.png)
+
+</details>
+
+> 以上畫面由 `tools/make_demo.py` 直接呼叫程式本身的繪圖程式產生；歌詞為示範用的原創文字。
+> 實際字型依系統而定（Windows 上是微軟正黑體 / Yu Gothic UI）。
+
 ## 檔案
 
 | 檔案 | 內容 |
@@ -17,6 +39,7 @@
 | `requirements-lock.txt` | 打包用的固定套件版本 |
 | `LICENSE`、`THIRD_PARTY_NOTICES.md`、`licenses/` | 本程式授權（MIT）與第三方元件授權 |
 | `tools/collect_licenses.py` | 打包時收集各套件的授權檔 |
+| `tools/make_demo.py`、`docs/` | 產生 README 示範畫面（需要 `pip install pillow`） |
 | `%APPDATA%\FloatingLyrics\config.json` | 自動產生：位置、字級、背景、時間偏移、鎖定、變色設定 |
 | `%APPDATA%\FloatingLyrics\lyrics_cache.json` | 自動產生：歌詞快取 |
 
