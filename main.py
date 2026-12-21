@@ -22,6 +22,7 @@ import time
 import romaji
 
 from lyrics import Lyrics, LyricsProvider, app_dir, clean_title, data_dir
+from lyrics_picker import LyricsPicker
 from media_info import MediaWatcher, NowPlaying
 
 CONFIG_PATH = os.path.join(data_dir(), "config.json")
@@ -559,6 +560,10 @@ class LyricsWindow(QWidget):
         act("偏移歸零", lambda: self.change_offset(None))
         m.addSeparator()
         act("鎖定位置（滑鼠穿透）　Ctrl+Alt+L", lambda on: self._apply_lock(on), checked=c["locked"])
+        pick = QAction("選擇歌詞版本…（手動修正）", m)
+        pick.setEnabled(self.watcher.get() is not None)
+        pick.triggered.connect(self.open_picker)
+        m.addAction(pick)
         act("重新抓取歌詞", self.refetch)
         # os.startfile 只開啟程式自己固定的設定資料夾，不含任何外部輸入
         act("開啟設定資料夾",
@@ -658,9 +663,29 @@ class LyricsWindow(QWidget):
         np = self.watcher.get()
         if np is None:
             return
-        key = self.loader.provider.cache_key(np.title, np.artist, np.duration)
-        self.loader.provider._cache.pop(key, None)
+        self.loader.provider.forget(np.title, np.artist, np.duration)   # 手動選的版本保留
         self.track_key = ""
+
+    def open_picker(self):
+        """手動修正歌詞：開啟「選擇歌詞版本」視窗（非強制回應，歌詞照常播放）"""
+        np = self.watcher.get()
+        if np is None:
+            return
+        if getattr(self, "_picker", None) is not None:
+            try:
+                self._picker.close()
+            except RuntimeError:       # 已經被刪除
+                pass
+
+        def changed(msg: str):
+            self.notify(msg)
+            self.track_key = ""        # 下一次 tick 會重新載入這首歌的歌詞
+
+        self._picker = LyricsPicker(self.loader.provider, np, changed)
+        self._picker.destroyed.connect(lambda *_: setattr(self, "_picker", None))
+        self._picker.show()
+        self._picker.raise_()
+        self._picker.activateWindow()
 
     def toggle_lock(self):
         """快捷鍵 / 雙擊系統匣圖示：切換鎖定，並跳出提示"""
@@ -728,6 +753,8 @@ def selftest() -> int:
         app = QApplication.instance() or QApplication(sys.argv)
         win = LyricsWindow(dict(DEFAULT_CONFIG), MediaWatcher())
         win.paintEvent(None)
+        LyricsPicker(win.loader.provider, NowPlaying("selftest", "", "", "", 0, 0, False),
+                     lambda _: None).close()
         lines.append(f"Qt OK, fonts={win.font_for(20, False).families()}")
     except Exception as e:
         ok = False

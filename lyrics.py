@@ -248,14 +248,19 @@ class LyricsProvider:
             # 檔案可能毀損或被改過：只保留格式正確的紀錄
             self._cache = {k: v for k, v in self._cache.items()
                            if isinstance(k, str) and isinstance(v, dict)
-                           and isinstance(v.get("synced", ""), str) and isinstance(v.get("plain", ""), str)}
+                           and isinstance(v.get("synced", ""), str) and isinstance(v.get("plain", ""), str)
+                           and isinstance(v.get("pinned", False), bool)}
         except (OSError, ValueError):
             self._cache = {}
 
     def _save(self):
         if len(self._cache) > MAX_CACHE_ENTRIES:     # 只留最近的紀錄，避免檔案無限長大
-            keep = sorted(self._cache.items(), key=lambda kv: kv[1].get("ts", 0))[-MAX_CACHE_ENTRIES:]
-            self._cache = dict(keep)
+            # 手動選擇的歌詞（pinned）永遠保留，只淘汰自動查到的舊紀錄
+            pinned = {k: v for k, v in self._cache.items() if v.get("pinned")}
+            auto = [kv for kv in self._cache.items() if not kv[1].get("pinned")]
+            room = max(0, MAX_CACHE_ENTRIES - len(pinned))
+            keep = sorted(auto, key=lambda kv: kv[1].get("ts", 0))[-room:] if room else []
+            self._cache = {**dict(keep), **pinned}
         tmp = self.cache_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(self._cache, f, ensure_ascii=False)
@@ -270,6 +275,8 @@ class LyricsProvider:
         with self._lock:
             hit = self._cache.get(key)
         # 有同步歌詞的快取一律採用；純文字 / 查無的紀錄只採用新版存的（舊版查詢邏輯可能漏掉同步歌詞）
+        if hit and hit.get("pinned"):          # 使用者手動選的版本最優先
+            return self._to_lyrics(hit, "manual")
         if hit and (hit.get("synced") or (hit.get("v", 1) >= CACHE_VERSION and (
                 hit.get("plain") or time.time() - hit.get("ts", 0) < NOT_FOUND_RETRY))):
             return self._to_lyrics(hit, "cache")
@@ -286,6 +293,62 @@ class LyricsProvider:
             except OSError as e:
                 print("快取寫入失敗：", e)
         return self._to_lyrics(rec, rec.get("via", ""))
+
+    # ---- 手動修正歌詞 ----
+    def search(self, title: str, artist: str = "", duration: float = 0) -> list[dict]:
+        """給「選擇歌詞版本」視窗用：回傳 LRCLIB 的候選清單（有同步歌詞、長度接近的排前面）。
+        title / artist 是使用者輸入的關鍵字，不做清理。網路錯誤會丟出例外。"""
+        t, a = title.strip(), artist.strip()
+        if not t and not a:
+            return []
+        params = []
+        if t and a:
+            params.append({"track_name": t, "artist_name": a})
+        params.append({"q": f"{t} {a}".strip()})
+        if t and a:
+            params.append({"q": t})
+        results, seen = [], set()
+        for p in params:
+            for x in self._req("search", p) or []:
+                if not isinstance(x, dict) or x.get("id") in seen:
+                    continue
+                if not (x.get("syncedLyrics") or x.get("plainLyrics")):
+                    continue
+                seen.add(x.get("id"))
+                results.append(x)
+        dur = round(duration) if duration else 0
+
+        def k(x):
+            diff = abs((x.get("duration") or 0) - dur) if dur else 0
+            return (not x.get("syncedLyrics"), diff)
+        return sorted(results, key=k)[:100]
+
+    def current_record(self, title, artist, duration) -> dict | None:
+        """這首歌目前快取的紀錄（看目前用的是哪一份、是不是手動選的）"""
+        with self._lock:
+            rec = self._cache.get(self.cache_key(title, artist, duration))
+        return dict(rec) if rec else None
+
+    def pin(self, title, artist, duration, result: dict):
+        """把使用者選的版本永久記在這首歌上，之後不會被自動查詢蓋掉"""
+        rec = self._rec(result, "manual")
+        rec.update(pinned=True, ts=time.time(), v=CACHE_VERSION)
+        with self._lock:
+            self._cache[self.cache_key(title, artist, duration)] = rec
+            self._save()
+
+    def unpin(self, title, artist, duration):
+        """取消手動選擇：刪掉這首歌的紀錄，下次會重新自動查詢"""
+        with self._lock:
+            self._cache.pop(self.cache_key(title, artist, duration), None)
+            self._save()
+
+    def forget(self, title, artist, duration):
+        """「重新抓取歌詞」用：只刪自動查到的紀錄，手動選的保留"""
+        with self._lock:
+            rec = self._cache.get(self.cache_key(title, artist, duration))
+            if rec and not rec.get("pinned"):
+                self._cache.pop(self.cache_key(title, artist, duration), None)
 
     @staticmethod
     def _to_lyrics(rec: dict, source: str) -> Lyrics:
