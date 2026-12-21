@@ -1,11 +1,11 @@
-PySide6>=6.6
+# 執行所需套件（從原始碼執行用；打包時使用 requirements-lock.txt 的固定版本）
+PySide6-Essentials>=6.6
 requests>=2.31
 # Windows SMTC（WinRT）綁定；只在 Windows 安裝
 winrt-runtime>=2.0; sys_platform == "win32"
 winrt-Windows.Media.Control>=2.0; sys_platform == "win32"
 winrt-Windows.Foundation>=2.0; sys_platform == "win32"
 winrt-Windows.Foundation.Collections>=2.0; sys_platform == "win32"
-# 日文歌詞轉羅馬拼音（MeCab 斷詞 + UniDic 詞典）
+# 日文歌詞轉羅馬拼音（詞典 unidic-lite 會在第一次需要時自動下載，不必安裝）
 cutlet>=0.5
 fugashi>=1.3
-unidic-lite>=1.0.8

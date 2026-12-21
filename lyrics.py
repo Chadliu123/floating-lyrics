@@ -28,6 +28,8 @@ API = "https://lrclib.net/api"
 USER_AGENT = "FloatingLyrics/0.1 (https://github.com/th-ch/youtube-music companion)"
 TIMEOUT = 8                     # 每個 HTTP 請求的逾時秒數
 NOT_FOUND_RETRY = 24 * 3600     # 查無歌詞的快取，一天後才再查一次
+MAX_RESPONSE = 5 * 1024 * 1024  # LRCLIB 單次回應上限 5 MB（正常一首歌只有幾 KB）
+MAX_CACHE_ENTRIES = 3000        # 快取最多保留幾首歌，超過就刪掉最舊的
 CACHE_VERSION = 2               # 快取格式版本；舊版「只有純文字」的紀錄會重查一次
 
 
@@ -243,10 +245,17 @@ class LyricsProvider:
                 self._cache: dict = json.load(f)
             if not isinstance(self._cache, dict):
                 self._cache = {}
+            # 檔案可能毀損或被改過：只保留格式正確的紀錄
+            self._cache = {k: v for k, v in self._cache.items()
+                           if isinstance(k, str) and isinstance(v, dict)
+                           and isinstance(v.get("synced", ""), str) and isinstance(v.get("plain", ""), str)}
         except (OSError, ValueError):
             self._cache = {}
 
     def _save(self):
+        if len(self._cache) > MAX_CACHE_ENTRIES:     # 只留最近的紀錄，避免檔案無限長大
+            keep = sorted(self._cache.items(), key=lambda kv: kv[1].get("ts", 0))[-MAX_CACHE_ENTRIES:]
+            self._cache = dict(keep)
         tmp = self.cache_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(self._cache, f, ensure_ascii=False)
@@ -284,11 +293,17 @@ class LyricsProvider:
 
     def _req(self, path: str, params: dict):
         """回傳 JSON；404 回傳 None；其他錯誤丟出例外"""
-        r = self._session.get(f"{API}/{path}", params=params, timeout=TIMEOUT)
-        if r.status_code == 404:
-            return None
-        r.raise_for_status()
-        return r.json()
+        with self._session.get(f"{API}/{path}", params=params, timeout=TIMEOUT, stream=True) as r:
+            if r.status_code == 404:
+                return None
+            r.raise_for_status()
+            # 邊讀邊計算大小，超過上限就中止，避免異常的超大回應吃光記憶體
+            body = bytearray()
+            for chunk in r.iter_content(64 * 1024):
+                body += chunk
+                if len(body) > MAX_RESPONSE:
+                    raise ValueError("LRCLIB 回應過大，已中止")
+        return json.loads(body.decode("utf-8"))
 
     def _fetch(self, title, artist, album, duration) -> dict | None:
         t, a = clean_title(title, artist), clean_artist(artist)

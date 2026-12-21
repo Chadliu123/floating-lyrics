@@ -64,6 +64,15 @@ def _sanitize(data) -> dict:
             ok = isinstance(v, (int, float)) and not isinstance(v, bool)
         if k in data and ok:
             cfg[k] = v
+    # 數值限制在合理範圍，避免設定檔被改成極端值（例如字級 10 億）讓程式卡死
+    cfg["font_size"] = max(12, min(96, cfg["font_size"]))
+    cfg["width"] = max(300, min(4000, cfg["width"]))
+    cfg["offset"] = max(-30.0, min(30.0, float(cfg["offset"])))
+    cfg["bg_level"] %= len(BG_ALPHAS)
+    cfg["hl_color"] %= len(HL_COLORS)
+    for k in ("x", "y"):
+        if cfg[k] is not None and abs(cfg[k]) > 100_000:
+            cfg[k] = None
     return cfg
 
 
@@ -99,13 +108,55 @@ def save_config(cfg: dict):
         print("設定存檔失敗：", e)
 
 
+class GlobalHotkey(QWidget):
+    """
+    Windows 全域快捷鍵：不管焦點在哪個視窗都能觸發。
+    用一個「永遠不顯示」的隱藏視窗向系統註冊（RegisterHotKey）並接收 WM_HOTKEY。
+    不用歌詞視窗本身，是因為切換鎖定會讓 Qt 重建歌詞視窗，註冊會跟著失效。
+    """
+    triggered = Signal()
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x0001, 0x0002, 0x4000
+    WM_HOTKEY = 0x0312
+    HOTKEY_ID = 0xB0C1
+
+    def __init__(self, vk: int = ord("L")):
+        super().__init__()
+        self.ok = False
+        if sys.platform != "win32":
+            return
+        import ctypes
+        from ctypes import wintypes
+        self._user32 = ctypes.windll.user32
+        self._MSG = wintypes.MSG
+        self._hwnd = int(self.winId())         # 建立原生視窗（不會顯示）
+        self.ok = bool(self._user32.RegisterHotKey(
+            self._hwnd, self.HOTKEY_ID, self.MOD_CONTROL | self.MOD_ALT | self.MOD_NOREPEAT, vk))
+        if not self.ok:
+            print("快捷鍵 Ctrl+Alt+L 註冊失敗（可能被其他程式佔用）")
+
+    def nativeEvent(self, event_type, message):
+        if self.ok and bytes(event_type) == b"windows_generic_MSG":
+            msg = self._MSG.from_address(int(message))
+            if msg.message == self.WM_HOTKEY and msg.wParam == self.HOTKEY_ID:
+                self.triggered.emit()
+                return True, 0
+        return False, 0
+
+    def unregister(self):
+        if self.ok:
+            self._user32.UnregisterHotKey(self._hwnd, self.HOTKEY_ID)
+            self.ok = False
+
+
 class LyricsLoader(QObject):
     """在背景執行緒查歌詞，查完用 Qt signal 送回 UI 執行緒"""
     loaded = Signal(str, object)    # (歌曲 key, Lyrics)
+    notice = Signal(str)            # 要在系統匣跳出的提示訊息
 
-    def __init__(self):
+    def __init__(self, want_romaji=lambda: True):
         super().__init__()
         self.provider = LyricsProvider()
+        self.want_romaji = want_romaji  # 目前設定是否要顯示羅馬拼音
 
     def request(self, np: NowPlaying):
         def work():
@@ -116,7 +167,16 @@ class LyricsLoader(QObject):
                 ly = Lyrics(source="error")
             try:
                 # 日文歌：整首一次轉好羅馬拼音（只轉主歌詞，不含附帶的翻譯行）
-                ly.romaji = romaji.romanize_lines([txt.split("\n", 1)[0] for _, txt in ly.lines])
+                mains = [txt.split("\n", 1)[0] for _, txt in ly.lines]
+                if romaji.is_japanese(mains) and self.want_romaji():
+                    if not romaji.dictionary_ready() and romaji.available():
+                        # 第一次遇到日文歌：先顯示歌詞，再下載詞典，下載完補上拼音
+                        self.loaded.emit(np.key, ly)
+                        self.notice.emit(f"第一次顯示羅馬拼音，正在下載日文詞典"
+                                         f"（約 {romaji.DICT_SIZE_MB} MB，只需一次）…")
+                        ok = romaji.download_dictionary()
+                        self.notice.emit("日文詞典下載完成" if ok else "日文詞典下載失敗，稍後會再試")
+                    ly.romaji = romaji.romanize_lines(mains)
             except Exception as e:
                 print("羅馬拼音轉換失敗：", e)
             print(f"[歌詞] {np.title} / {np.artist} → {ly.source}，{len(ly.lines)} 行")
@@ -129,8 +189,9 @@ class LyricsWindow(QWidget):
         super().__init__()
         self.cfg = cfg
         self.watcher = watcher
-        self.loader = LyricsLoader()
+        self.loader = LyricsLoader(want_romaji=lambda: self.cfg["romaji"])
         self.loader.loaded.connect(self.on_lyrics_loaded)
+        self.loader.notice.connect(self.notify)
 
         self.track_key = ""
         self.lyrics: Lyrics | None = None
@@ -375,16 +436,20 @@ class LyricsWindow(QWidget):
         act("卡拉 OK 逐字變色", lambda on: self.set_cfg("karaoke", bool(on)), checked=c["karaoke"])
         act(f"變色顏色：{HL_COLORS[c['hl_color'] % len(HL_COLORS)][0]}（點擊切換）",
             lambda: self.set_cfg("hl_color", (c["hl_color"] + 1) % len(HL_COLORS)))
-        act("日文加註羅馬拼音" + ("" if romaji.available() else "（無法使用）"),
+        act("日文加註羅馬拼音" + ("（無法使用）" if not romaji.available() else
+                               "" if romaji.dictionary_ready() else
+                               f"（首次需下載約 {romaji.DICT_SIZE_MB} MB 詞典）"),
             self.toggle_romaji, checked=c["romaji"])
         m.addSeparator()
         act(f"歌詞提早 0.5 秒（偏移 {c['offset']:+.1f}s）", lambda: self.change_offset(+0.5))
         act("歌詞延後 0.5 秒", lambda: self.change_offset(-0.5))
         act("偏移歸零", lambda: self.change_offset(None))
         m.addSeparator()
-        act("鎖定位置（滑鼠穿透）", lambda on: self._apply_lock(on), checked=c["locked"])
+        act("鎖定位置（滑鼠穿透）　Ctrl+Alt+L", lambda on: self._apply_lock(on), checked=c["locked"])
         act("重新抓取歌詞", self.refetch)
-        act("開啟設定資料夾", lambda: os.startfile(data_dir()) if hasattr(os, "startfile") else None)
+        # os.startfile 只開啟程式自己固定的設定資料夾，不含任何外部輸入
+        act("開啟設定資料夾",
+            lambda: os.startfile(data_dir()) if hasattr(os, "startfile") else None)  # nosec B606
         m.addSeparator()
         act("結束", QApplication.quit)
         return m
@@ -401,6 +466,11 @@ class LyricsWindow(QWidget):
         self.cfg["x"], self.cfg["y"] = self.x(), self.y()
         self._apply_geometry()         # 拼音列會改變視窗高度
         self.set_cfg("romaji", bool(on))
+        if on and self.lyrics is not None and not self.lyrics.romaji:
+            self.track_key = ""        # 下一格重新載入這首歌
+
+    def notify(self, text: str, ms: int = 2500):
+        self.tray.showMessage("懸浮歌詞", text, QSystemTrayIcon.Information, ms)
 
     def set_cfg(self, key: str, value):
         self.cfg[key] = value
@@ -428,8 +498,13 @@ class LyricsWindow(QWidget):
         self.loader.provider._cache.pop(key, None)
         self.track_key = ""
 
+    def toggle_lock(self):
+        """快捷鍵 / 雙擊系統匣圖示：切換鎖定，並跳出提示"""
+        self._apply_lock(not self.cfg["locked"])
+        self.notify("已鎖定（滑鼠穿透）" if self.cfg["locked"] else "已解鎖，可以拖曳和按右鍵", 1500)
+
     def _apply_lock(self, locked: bool, show: bool = True):
-        """鎖定時整個視窗讓滑鼠穿透；要解鎖請用系統匣圖示的選單"""
+        """鎖定時整個視窗讓滑鼠穿透；解鎖方式：系統匣選單、雙擊系統匣圖示、Ctrl+Alt+L"""
         self.cfg["locked"] = bool(locked)
         self.setWindowFlag(Qt.WindowTransparentForInput, self.cfg["locked"])
         if show and self.opacity > 0:
@@ -450,12 +525,17 @@ class LyricsWindow(QWidget):
         p.drawText(pm.rect(), Qt.AlignCenter, "♪")
         p.end()
         self.tray = QSystemTrayIcon(QIcon(pm), self)
-        self.tray.setToolTip("懸浮歌詞（右鍵開選單）")
+        self.tray.setToolTip("懸浮歌詞\n右鍵：選單\n雙擊或 Ctrl+Alt+L：鎖定／解鎖")
+        self.tray.activated.connect(self._on_tray_activated)
         # 每次打開都重建選單，讓勾選狀態、數值保持最新
         self._tray_menu = QMenu()
         self._tray_menu.aboutToShow.connect(self._refresh_tray_menu)
         self.tray.setContextMenu(self._tray_menu)
         self.tray.show()
+
+    def _on_tray_activated(self, reason):
+        if reason == QSystemTrayIcon.DoubleClick:
+            self.toggle_lock()
 
     def _refresh_tray_menu(self):
         self._tray_menu.clear()
@@ -488,21 +568,49 @@ def selftest() -> int:
     except Exception as e:
         ok = False
         lines.append(f"Qt FAIL: {e!r}")
+    if not romaji.dictionary_ready():
+        lines.append(f"Romaji dictionary download: {romaji.download_dictionary()}")
     r = romaji.to_romaji("君の名は")
     if r.startswith("kimi"):
         lines.append(f"Romaji OK: 君の名は → {r}")
     else:
         ok = False
         lines.append(f"Romaji FAIL: {r!r} ({romaji._error})")
+    try:   # 快捷鍵只記錄結果：CI 機器的桌面環境不一定允許註冊，不列入成敗
+        hk = GlobalHotkey()
+        lines.append(f"Hotkey Ctrl+Alt+L registered: {hk.ok}")
+        hk.unregister()
+    except Exception as e:
+        lines.append(f"Hotkey error: {e!r}")
     lines.append("RESULT: " + ("PASS" if ok else "FAIL"))
     with open(os.path.join(app_dir(), "selftest.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     return 0 if ok else 1
 
 
+def already_running() -> bool:
+    """
+    只允許開一個：同時開兩個會互相覆寫設定與快取、搶同一個快捷鍵。
+    用 Windows 具名 Mutex 判斷（程式結束時系統會自動釋放）。
+    """
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    global _instance_mutex                  # 保持參考，程式執行期間都不釋放
+    _instance_mutex = kernel32.CreateMutexW(None, False, "Local\\FloatingLyrics.SingleInstance")
+    return kernel32.GetLastError() == 183   # ERROR_ALREADY_EXISTS
+
+
 def main():
     if "--selftest" in sys.argv:
         sys.exit(selftest())
+    if already_running():
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, "懸浮歌詞已經在執行中了。\n請看工作列右下角的 ♪ 圖示。",
+                                         "懸浮歌詞", 0x40)
+        sys.exit(0)
     # 高 DPI 下字型邊緣比較銳利
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
@@ -516,6 +624,11 @@ def main():
     watcher = MediaWatcher()
     watcher.start()
     win = LyricsWindow(load_config(), watcher)
+    hotkey = GlobalHotkey()
+    hotkey.triggered.connect(win.toggle_lock)
+    if sys.platform == "win32" and not hotkey.ok:
+        win.notify("快捷鍵 Ctrl+Alt+L 被其他程式佔用，請改用雙擊系統匣圖示來鎖定／解鎖", 4000)
+    app.aboutToQuit.connect(hotkey.unregister)
     app.aboutToQuit.connect(watcher.stop)
     app.aboutToQuit.connect(lambda: save_config(win.cfg))
     sys.exit(app.exec())

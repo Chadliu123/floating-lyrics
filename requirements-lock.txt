@@ -1,0 +1,26 @@
+# 打包用的固定版本（GitHub Actions 使用）。
+# 固定版本可避免「套件被入侵或發布壞版本時自動被用到」；更新由 Dependabot 開 PR 提醒。
+PySide6-Essentials==6.12.1
+shiboken6==6.12.1
+requests==2.34.2
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.22
+urllib3==2.8.1
+cutlet==0.5.2
+fugashi==1.5.2
+jaconv==0.5.0
+mojimoji==0.0.13
+winrt-runtime==4.2.1; sys_platform == "win32"
+winrt-Windows.Foundation==4!10.0.28000.3231; sys_platform == "win32"
+winrt-Windows.Foundation.Collections==4!10.0.28000.3231; sys_platform == "win32"
+winrt-Windows.Media.Control==4!10.0.28000.3231; sys_platform == "win32"
+winrt-Windows.Storage.Streams==4!10.0.28000.3231; sys_platform == "win32"
+typing-extensions==4.16.0
+# 打包工具
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
+altgraph==0.17.5
+pefile==2024.8.26
+pywin32-ctypes==0.2.3; sys_platform == "win32"
+setuptools==84.2.1

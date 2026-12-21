@@ -13,7 +13,8 @@
 | `main.py` | 懸浮視窗、右鍵選單、系統匣圖示、設定存檔 |
 | `media_info.py` | 讀取 SMTC、推算目前播放秒數（可單獨執行測試） |
 | `lyrics.py` | 歌名清理、LRCLIB 查詢、LRC 解析、快取（可單獨執行測試） |
-| `romaji.py` | 日文歌詞轉羅馬拼音（可單獨執行測試） |
+| `romaji.py` | 日文歌詞轉羅馬拼音、詞典下載與驗證（可單獨執行測試） |
+| `requirements-lock.txt` | 打包用的固定套件版本 |
 | `%APPDATA%\FloatingLyrics\config.json` | 自動產生：位置、字級、背景、時間偏移、鎖定、變色設定 |
 | `%APPDATA%\FloatingLyrics\lyrics_cache.json` | 自動產生：歌詞快取 |
 
@@ -23,6 +24,8 @@
 
 每次推送到 `main` 分支，GitHub Actions 都會在 Windows 上自動打包，並發布到這個 repo 的 **Releases → latest**。
 下載 `FloatingLyrics-windows.zip`，**整個解壓縮**後，打開 `FloatingLyrics` 資料夾，雙擊 `FloatingLyrics.exe` 即可執行。
+
+> 第一次播放日文歌時，會自動下載日文詞典（約 45 MB，只需一次）來顯示羅馬拼音；不聽日文歌就不會下載。
 
 > `FloatingLyrics.exe` 要和旁邊的 `_internal` 資料夾放在一起，不能只把 exe 單獨拿出來。想放桌面的話，請對 exe 按右鍵 →「傳送到 → 桌面（建立捷徑）」。
 
@@ -75,7 +78,11 @@ python main.py
   - 卡拉 OK 逐字變色（開／關）、變色顏色：青 → 粉 → 金 → 綠
   - 日文加註羅馬拼音（開／關）
   - 歌詞提早 / 延後 0.5 秒、偏移歸零
-  - 鎖定位置（滑鼠穿透）：鎖定後點擊會穿過歌詞視窗。**要解鎖請在系統匣的 ♪ 圖示按右鍵**
+  - 鎖定位置（滑鼠穿透）：鎖定後點擊會穿過歌詞視窗。解鎖方式有三種：
+    - 按 **`Ctrl + Alt + L`**（任何時候都有效，再按一次又會鎖定）
+    - **雙擊**系統匣的 ♪ 圖示
+    - 在系統匣的 ♪ 圖示按右鍵，取消勾選「鎖定位置」
+    - 找不到 ♪ 圖示？點工作列右下角的「^」展開隱藏的圖示
   - 重新抓取歌詞（刪掉這首歌的快取再查一次）
   - 結束
 - 換歌時自動重抓歌詞；暫停時變淡；沒有媒體時淡出隱藏。
@@ -83,6 +90,7 @@ python main.py
 ### 日文羅馬拼音
 
 - 用 [cutlet](https://github.com/polm/cutlet)（MeCab 斷詞 + UniDic 詞典）依上下文判斷讀音，例如「君」→ kimi、助詞「は」→ wa。
+- 詞典（unidic-lite，解壓後 248 MB）不隨程式附帶，第一次遇到日文歌時才從 PyPI 下載到 `%APPDATA%\FloatingLyrics`，並以 SHA-256 驗證。
 - 整首歌有一定比例的句子含假名才算日文歌；中文歌不會出現拼音列。
 - 歌詞檔本身就附羅馬拼音時，優先使用歌詞檔的版本。
 - 自動轉換偶爾會念錯漢字的讀音（尤其是歌詞特有的唸法），這是詞典判斷的限制。
@@ -103,13 +111,40 @@ python main.py
 ## 打包成 exe
 
 ```bat
-pip install pyinstaller
-pyinstaller --noconfirm --noconsole --name FloatingLyrics --collect-all winrt --collect-all cutlet --collect-all fugashi --collect-data unidic_lite --hidden-import unidic_lite --exclude-module tkinter --add-binary ".venv\Lib\site-packages\fugashi.libs\*;fugashi.libs" main.py
+pip install -r requirements-lock.txt
+pyinstaller --noconfirm --noconsole --name FloatingLyrics --collect-all winrt --collect-all cutlet --collect-all fugashi --exclude-module tkinter --exclude-module unidic_lite --add-binary ".venv\Lib\site-packages\fugashi.libs\*;fugashi.libs" main.py
 ```
 
 產出在 `dist\FloatingLyrics\` 資料夾（`FloatingLyrics.exe` 加上 `_internal`）。
-這裡用「資料夾版」而不是 `--onefile`：日文詞典有 248 MB，單一 exe 每次啟動都要先解壓到暫存資料夾，會慢好幾秒。
-如果打包後抓不到歌曲，先拿掉 `--noconsole` 重新打包，就能從主控台看到錯誤訊息。
+GitHub Actions 打包時還會移除用不到的 Qt 元件（軟體 OpenGL、QML、PDF、網路等），詳見 `.github/workflows/build.yml`。
+
+## 隱私與資安
+
+**會連線到哪裡：**
+- `lrclib.net`：查歌詞時送出歌名、歌手、專輯、歌曲長度。
+- `files.pythonhosted.org`（PyPI）：第一次需要羅馬拼音時下載日文詞典。
+- 不收集、不上傳任何其他資料，也沒有使用統計。
+
+**程式本身的防護：**
+- 只使用 HTTPS 並驗證憑證；回應大小有上限（歌詞 5 MB、詞典 64 MB）。
+- 日文詞典以寫死的 SHA-256 驗證，不符就捨棄；解壓時擋掉路徑穿越與特殊檔案。
+- 設定檔、快取檔讀入時會驗證格式與數值範圍，毀損或被竄改也不會讓程式出錯或卡死。
+- 歌詞一律當純文字繪製，不解析 HTML。
+- 只允許同時執行一個，避免互相覆寫檔案。
+
+**打包流程（供應鏈）：**
+- 套件以 `requirements-lock.txt` 固定版本；GitHub Actions 以 commit SHA 固定版本。
+- 每次打包都跑 [bandit](https://github.com/PyCQA/bandit)（程式碼）與 [pip-audit](https://github.com/pypa/pip-audit)（已知漏洞），有問題就中止，不會發布。
+- 打包工作只有唸讀權限；發布工作才有寫入權限，而且不執行任何第三方套件。
+- Dependabot 每週檢查套件與 Actions 的更新。
+
+**驗證下載的檔案：** Releases 頁面有附 zip 的 SHA-256，在 PowerShell 執行以下指令比對：
+
+```powershell
+Get-FileHash FloatingLyrics-windows.zip
+```
+
+**已知限制：** exe 沒有數位簽章（需付費購買憑證），所以第一次執行時 Windows SmartScreen 會跳出警告。
 
 ## 常見問題
 

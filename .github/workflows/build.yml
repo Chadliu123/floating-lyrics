@@ -1,33 +1,48 @@
-# 在 GitHub 的 Windows 機器上自動打包 FloatingLyrics.exe
-# 觸發時機：推送到 main 分支，或在 Actions 頁面手動按「Run workflow」
+# 在 GitHub 的 Windows 機器上自動打包 FloatingLyrics
+# 觸發：推送到 main、Pull Request（只打包測試、不發布）、或在 Actions 頁面手動執行
+#
+# 資安設計：
+# - 第三方 Action 一律用完整 commit SHA 固定版本（標籤可能被移動），註解標示對應版本
+# - 預設權限唯讀；只有最後的 release 工作有寫入權限，而且它不安裝、不執行任何第三方套件
+# - 套件用 requirements-lock.txt 固定版本，每次打包都跑 bandit 與 pip-audit
 name: Build Windows EXE
 
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: write   # 發布到 Releases 需要
+  contents: read
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
-          cache: pip
 
-      - name: 安裝套件
+      - name: 安裝套件（固定版本）
+        run: pip install -r requirements-lock.txt
+
+      - name: 資安掃描（程式碼 bandit、套件漏洞 pip-audit）
+        shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          # 掃描工具裝在獨立的虛擬環境，不會混進打包結果
+          python -m venv .audit
+          .audit\Scripts\python -m pip install --quiet bandit==1.9.4 pip-audit==2.10.1
+          .audit\Scripts\bandit -r . -x ./.git,./.audit -ll
+          if ($LASTEXITCODE -ne 0) { throw "bandit 發現中高風險問題" }
+          .audit\Scripts\pip-audit -r requirements-lock.txt --no-deps --progress-spinner off
+          if ($LASTEXITCODE -ne 0) { throw "pip-audit 發現有已知漏洞的套件" }
 
-      # 用「資料夾版」打包（exe + _internal 資料夾）：
-      # 日文詞典有 248 MB，單一 exe 每次啟動都要先解壓，資料夾版則直接讀取，啟動快很多
+      # 「資料夾版」打包（exe + _internal 資料夾）：比單一 exe 啟動快，也不會每次解壓到暫存資料夾
       - name: 打包
         shell: pwsh
         run: |
@@ -40,41 +55,84 @@ jobs:
             --collect-all winrt `
             --collect-all cutlet `
             --collect-all fugashi `
-            --collect-data unidic_lite `
-            --hidden-import unidic_lite `
             --exclude-module tkinter `
+            --exclude-module unidic_lite `
             @extra `
             main.py
           if ($LASTEXITCODE -ne 0) { throw "PyInstaller 失敗" }
 
-      - name: 執行 exe 自我檢查（SMTC / Qt 能否載入）
+      - name: 瘦身：移除用不到的 Qt 元件
+        shell: pwsh
+        run: |
+          $root = "dist\FloatingLyrics"
+          $q = "$root\_internal\PySide6"
+          $before = (Get-ChildItem $root -Recurse -File | Measure-Object Length -Sum).Sum
+          # 軟體 OpenGL、QML/Quick、PDF、網路、SVG 等：本程式只用 QtWidgets 畫 2D，用不到
+          foreach ($p in "opengl32sw.dll","Qt6Quick*.dll","Qt6Qml*.dll","Qt6Pdf*.dll","Qt6Network.dll",
+                         "Qt6OpenGL*.dll","Qt6Svg*.dll","Qt6VirtualKeyboard*.dll") {
+            Get-ChildItem $q -Filter $p -File -ErrorAction SilentlyContinue | Remove-Item
+          }
+          Remove-Item "$q\translations" -Recurse -Force -ErrorAction SilentlyContinue
+          foreach ($d in "imageformats","iconengines","generic","networkinformation","tls",
+                         "platforminputcontexts","qmltooling") {
+            Remove-Item "$q\plugins\$d" -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          # 平台外掛只留 Windows 用的 qwindows.dll
+          Get-ChildItem "$q\plugins\platforms" -File | Where-Object Name -ne "qwindows.dll" | Remove-Item
+          $after = (Get-ChildItem $root -Recurse -File | Measure-Object Length -Sum).Sum
+          "瘦身：{0:N1} MB → {1:N1} MB" -f ($before / 1MB), ($after / 1MB)
+
+      # 瘦身後一定要再跑自我檢查：確認刪掉的東西真的沒用到
+      - name: 執行 exe 自我檢查（SMTC / Qt / 羅馬拼音詞典下載 / 快捷鍵）
         shell: pwsh
         run: |
           $p = Start-Process dist\FloatingLyrics\FloatingLyrics.exe -ArgumentList "--selftest" -PassThru
-          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "selftest 逾時" }
+          if (-not $p.WaitForExit(300000)) { $p.Kill(); throw "selftest 逾時" }
           Get-Content dist\FloatingLyrics\selftest.txt
           if ($p.ExitCode -ne 0) { throw "selftest 失敗，exit code $($p.ExitCode)" }
           Remove-Item dist\FloatingLyrics\selftest.txt
 
-      - name: 壓縮成 zip（瀏覽器對 zip 比較不會跳出「不信任」的下載警告）
+      - name: 壓縮成 zip 並計算 SHA-256
         shell: pwsh
         run: |
           Copy-Item README.md dist\FloatingLyrics\說明.md
-          Compress-Archive -Path dist\FloatingLyrics -DestinationPath dist\FloatingLyrics-windows.zip -Force
-          "{0:N0} MB" -f ((Get-Item dist\FloatingLyrics-windows.zip).Length / 1MB)
+          Compress-Archive -Path dist\FloatingLyrics -DestinationPath dist\FloatingLyrics-windows.zip -CompressionLevel Optimal -Force
+          $h = (Get-FileHash dist\FloatingLyrics-windows.zip -Algorithm SHA256).Hash
+          Set-Content dist\sha256.txt $h
+          "zip：{0:N1} MB，SHA-256 {1}" -f ((Get-Item dist\FloatingLyrics-windows.zip).Length / 1MB), $h
 
-      - name: 上傳成 Artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: FloatingLyrics
-          path: dist/FloatingLyrics-windows.zip
+          path: |
+            dist/FloatingLyrics-windows.zip
+            dist/sha256.txt
+
+  release:
+    # 只有推送到 main 才發布；這個工作不 checkout、不安裝套件，只上傳打包好的檔案
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: FloatingLyrics
 
       - name: 發布到 Releases（標籤 latest，每次覆蓋）
-        if: github.ref == 'refs/heads/main'
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
         run: |
-          gh release delete latest --yes --cleanup-tag 2>$null
-          $global:LASTEXITCODE = 0
-          gh release create latest dist/FloatingLyrics-windows.zip --title "最新版 FloatingLyrics" --notes "由 GitHub Actions 自動打包（commit ${{ github.sha }}）"
+          SHA256=$(cat sha256.txt | tr -d '\r\n')
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest FloatingLyrics-windows.zip \
+            --title "最新版 FloatingLyrics" \
+            --notes "由 GitHub Actions 自動打包（commit ${COMMIT}）
+
+          **FloatingLyrics-windows.zip 的 SHA-256：**
+          \`${SHA256}\`
+
+          驗證方式（PowerShell）：\`Get-FileHash FloatingLyrics-windows.zip\`，比對上面的值是否相同。"

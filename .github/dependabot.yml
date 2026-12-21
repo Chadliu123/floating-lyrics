@@ -1,0 +1,11 @@
+# Dependabot：每週檢查套件與 GitHub Actions 是否有新版本或安全更新，自動開 PR
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
