@@ -28,6 +28,7 @@ API = "https://lrclib.net/api"
 USER_AGENT = "FloatingLyrics/0.1 (https://github.com/th-ch/youtube-music companion)"
 TIMEOUT = 8                     # 每個 HTTP 請求的逾時秒數
 NOT_FOUND_RETRY = 24 * 3600     # 查無歌詞的快取，一天後才再查一次
+CACHE_VERSION = 2               # 快取格式版本；舊版「只有純文字」的紀錄會重查一次
 
 
 def app_dir() -> str:
@@ -257,14 +258,16 @@ class LyricsProvider:
         key = self.cache_key(title, artist, duration)
         with self._lock:
             hit = self._cache.get(key)
-        if hit and (hit.get("synced") or hit.get("plain")
-                    or time.time() - hit.get("ts", 0) < NOT_FOUND_RETRY):
+        # 有同步歌詞的快取一律採用；純文字 / 查無的紀錄只採用新版存的（舊版查詢邏輯可能漏掉同步歌詞）
+        if hit and (hit.get("synced") or (hit.get("v", 1) >= CACHE_VERSION and (
+                hit.get("plain") or time.time() - hit.get("ts", 0) < NOT_FOUND_RETRY))):
             return self._to_lyrics(hit, "cache")
 
         rec = self._fetch(title, artist, album, duration)
         if rec is None:            # 網路錯誤：不寫入快取，下次換歌回來會再試
             return Lyrics(source="error")
         rec["ts"] = time.time()
+        rec["v"] = CACHE_VERSION
         with self._lock:
             self._cache[key] = rec
             try:
@@ -295,18 +298,32 @@ class LyricsProvider:
                 attempts.append({"track_name": t, "artist_name": a, "album_name": album, "duration": dur})
             if dur:
                 attempts.append({"track_name": t, "artist_name": a, "duration": dur})
+            plain_fallback = None
             for p in attempts:
                 d = self._req("get", p)
-                if d and (d.get("syncedLyrics") or d.get("plainLyrics")) and not d.get("instrumental"):
+                if not d or d.get("instrumental"):
+                    continue
+                if d.get("syncedLyrics"):
                     return self._rec(d, "get")
+                if d.get("plainLyrics") and plain_fallback is None:
+                    # 只有純文字：先記下來當備案，繼續找有沒有別人上傳的同步版本
+                    plain_fallback = d
 
-            # 2) 模糊搜尋：先用欄位搜尋，再用 q= 全文搜尋
-            results = []
+            # 2) 模糊搜尋：先用欄位搜尋，再用 q= 全文搜尋，結果累積起來一起挑
+            results, seen = [], set()
+            best = None
             for p in ({"track_name": t, "artist_name": a}, {"q": f"{t} {a}"}, {"q": t}):
-                results = self._req("search", p) or []
-                if any(x.get("syncedLyrics") for x in results):
-                    break
-            best = self._choose(results, dur)
+                for x in self._req("search", p) or []:
+                    if x.get("id") not in seen:
+                        seen.add(x.get("id"))
+                        results.append(x)
+                best = self._choose(results, dur)
+                if best and best.get("syncedLyrics"):
+                    return self._rec(best, "search")
+
+            # 3) 都沒有同步歌詞 → 退回純文字
+            if plain_fallback:
+                return self._rec(plain_fallback, "get")
             if best:
                 return self._rec(best, "search")
             return {"synced": "", "plain": "", "via": "notfound"}
