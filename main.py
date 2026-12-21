@@ -16,10 +16,10 @@ from PySide6.QtGui import (QAction, QColor, QFont, QFontMetricsF, QIcon, QPainte
                            QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
-from lyrics import Lyrics, LyricsProvider, app_dir
+from lyrics import Lyrics, LyricsProvider, app_dir, data_dir
 from media_info import MediaWatcher, NowPlaying
 
-CONFIG_PATH = os.path.join(app_dir(), "config.json")
+CONFIG_PATH = os.path.join(data_dir(), "config.json")
 DEFAULT_CONFIG = {
     "x": None, "y": None,          # 視窗位置（None = 螢幕下方置中）
     "width": 900,                  # 視窗寬度
@@ -37,14 +37,56 @@ FONT_FAMILIES = ["Microsoft JhengHei UI", "Microsoft JhengHei", "Yu Gothic UI",
                  "Meiryo", "Segoe UI", "Noto Sans CJK TC", "sans-serif"]
 
 
-def load_config() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
+def _read_json(path: str):
     try:
-        with open(CONFIG_PATH, encoding="utf-8") as f:
-            cfg.update(json.load(f))
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
     except (OSError, ValueError):
-        pass
+        return None
+
+
+def _sanitize(data) -> dict:
+    """只接受本程式認得、型別也正確的欄位，其他一律忽略"""
+    cfg = dict(DEFAULT_CONFIG)
+    if not isinstance(data, dict):
+        return cfg
+    for k, default in DEFAULT_CONFIG.items():
+        v = data.get(k)
+        if k in ("x", "y"):
+            ok = v is None or (isinstance(v, int) and not isinstance(v, bool))
+        elif isinstance(default, bool):
+            ok = isinstance(v, bool)
+        elif isinstance(default, int):
+            ok = isinstance(v, int) and not isinstance(v, bool)
+        else:
+            ok = isinstance(v, (int, float)) and not isinstance(v, bool)
+        if k in data and ok:
+            cfg[k] = v
     return cfg
+
+
+def _migrate_old_files():
+    """
+    舊版把設定與快取放在 exe 旁邊。只有在確定是「本程式的檔案」時才複製到新位置，
+    而且只複製、不修改也不刪除原檔。同資料夾裡別的程式的 config.json 絕對不碰。
+    """
+    old_dir = app_dir()
+    if os.path.normcase(old_dir) == os.path.normcase(data_dir()):
+        return
+    old_cfg = _read_json(os.path.join(old_dir, "config.json"))
+    if (not os.path.exists(CONFIG_PATH) and isinstance(old_cfg, dict) and old_cfg
+            and set(old_cfg) <= set(DEFAULT_CONFIG)):
+        save_config(_sanitize(old_cfg))
+    new_cache = os.path.join(data_dir(), "lyrics_cache.json")
+    old_cache = _read_json(os.path.join(old_dir, "lyrics_cache.json"))
+    if (not os.path.exists(new_cache) and isinstance(old_cache, dict) and old_cache
+            and all(isinstance(v, dict) and "synced" in v for v in old_cache.values())):
+        with open(new_cache, "w", encoding="utf-8") as f:
+            json.dump(old_cache, f, ensure_ascii=False)
+
+
+def load_config() -> dict:
+    return _sanitize(_read_json(CONFIG_PATH))
 
 
 def save_config(cfg: dict):
@@ -305,6 +347,7 @@ class LyricsWindow(QWidget):
         m.addSeparator()
         act("鎖定位置（滑鼠穿透）", lambda on: self._apply_lock(on), checked=c["locked"])
         act("重新抓取歌詞", self.refetch)
+        act("開啟設定資料夾", lambda: os.startfile(data_dir()) if hasattr(os, "startfile") else None)
         m.addSeparator()
         act("結束", QApplication.quit)
         return m
@@ -417,6 +460,10 @@ def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)    # 視窗隱藏時不要自動結束
 
+    try:
+        _migrate_old_files()
+    except OSError as e:
+        print("舊設定搬移失敗：", e)
     watcher = MediaWatcher()
     watcher.start()
     win = LyricsWindow(load_config(), watcher)

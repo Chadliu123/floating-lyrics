@@ -13,15 +13,17 @@
 | `main.py` | 懸浮視窗、右鍵選單、系統匣圖示、設定存檔 |
 | `media_info.py` | 讀取 SMTC、推算目前播放秒數（可單獨執行測試） |
 | `lyrics.py` | 歌名清理、LRCLIB 查詢、LRC 解析、快取（可單獨執行測試） |
-| `config.json` | 自動產生：位置、字級、背景、時間偏移、鎖定狀態 |
-| `lyrics_cache.json` | 自動產生：歌詞快取 |
+| `%APPDATA%\FloatingLyrics\config.json` | 自動產生：位置、字級、背景、時間偏移、鎖定、變色設定 |
+| `%APPDATA%\FloatingLyrics\lyrics_cache.json` | 自動產生：歌詞快取 |
 
-## 直接下載 exe（不用裝 Python）
+設定與快取放在專屬資料夾，不會和 exe 旁邊其他程式的檔案互相干擾。右鍵選單的「開啟設定資料夾」可以直接打開它。
+
+## 直接下載（不用裝 Python）
 
 每次推送到 `main` 分支，GitHub Actions 都會在 Windows 上自動打包，並發布到這個 repo 的 **Releases → latest**。
-下載 `FloatingLyrics.exe` 後雙擊即可執行。
+下載 `FloatingLyrics-windows.zip`，解壓縮後雙擊 `FloatingLyrics.exe` 即可執行。
 
-> Windows 可能跳出「Windows 已保護您的電腦」，因為這個 exe 沒有數位簽章。按「其他資訊 → 仍要執行」即可。
+> 這個 exe 沒有數位簽章，第一次執行時 Windows 可能跳出「Windows 已保護您的電腦」，按「其他資訊 → 仍要執行」即可。
 
 ## 安裝（從原始碼執行）
 
@@ -94,11 +96,11 @@ pip install pyinstaller
 pyinstaller --noconfirm --onefile --noconsole --name FloatingLyrics --collect-all winrt --exclude-module tkinter main.py
 ```
 
-產出在 `dist\FloatingLyrics.exe`。`config.json`、`lyrics_cache.json` 會建立在 exe 所在的資料夾。
+產出在 `dist\FloatingLyrics.exe`。
 如果打包後抓不到歌曲，先拿掉 `--noconsole` 重新打包，就能從主控台看到錯誤訊息。
 
 ## 常見問題
 
-- **秒數不準 / 歌詞早晚了一點**：用右鍵選單的 ±0.5 秒調整，偏移量會存進 config.json。
+- **秒數不準 / 歌詞早晚了一點**：用右鍵選單的 ±0.5 秒調整，偏移量會存進設定檔。
 - **抓不到歌曲**：執行 `python media_info.py` 看看來源清單裡有沒有你的播放器。瀏覽器需要開啟「硬體媒體按鍵處理」（Chrome 預設開啟）。
 - **找不到歌詞**：LRCLIB 是社群資料庫，冷門歌曲可能沒有。查無結果會快取一天，要馬上重試請用「重新抓取歌詞」。

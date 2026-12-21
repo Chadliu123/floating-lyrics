@@ -31,10 +31,21 @@ NOT_FOUND_RETRY = 24 * 3600     # 查無歌詞的快取，一天後才再查一�
 
 
 def app_dir() -> str:
-    """設定檔 / 快取放在程式旁邊（打包成 exe 時放在 exe 旁邊）"""
+    """程式本身所在的資料夾（打包成 exe 時是 exe 所在的資料夾）"""
     if getattr(sys, "frozen", False):
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.abspath(__file__))
+
+
+def data_dir() -> str:
+    """
+    設定檔與快取的專屬資料夾：Windows 為 %APPDATA%\\FloatingLyrics。
+    不放在 exe 旁邊，避免和同資料夾裡其他程式的 config.json 撞名而互相覆蓋。
+    """
+    base = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), ".config")
+    d = os.path.join(base, "FloatingLyrics")
+    os.makedirs(d, exist_ok=True)
+    return d
 
 
 # ---------------------------------------------------------------------------
@@ -220,13 +231,15 @@ def lyrics_from_lrc(text: str, plain: str = "", source: str = "") -> Lyrics:
 # ---------------------------------------------------------------------------
 class LyricsProvider:
     def __init__(self, cache_path: str | None = None):
-        self.cache_path = cache_path or os.path.join(app_dir(), "lyrics_cache.json")
+        self.cache_path = cache_path or os.path.join(data_dir(), "lyrics_cache.json")
         self._lock = threading.Lock()
         self._session = requests.Session()
         self._session.headers["User-Agent"] = USER_AGENT
         try:
             with open(self.cache_path, encoding="utf-8") as f:
                 self._cache: dict = json.load(f)
+            if not isinstance(self._cache, dict):
+                self._cache = {}
         except (OSError, ValueError):
             self._cache = {}
 

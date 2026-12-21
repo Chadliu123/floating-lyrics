@@ -43,11 +43,19 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "selftest 失敗，exit code $($p.ExitCode)" }
           Remove-Item dist\selftest.txt
 
+      - name: 壓縮成 zip（瀏覽器對 zip 比較不會跳出「不信任」的下載警告）
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force pkg | Out-Null
+          Copy-Item dist\FloatingLyrics.exe pkg\
+          Copy-Item README.md pkg\說明.md
+          Compress-Archive -Path pkg\* -DestinationPath dist\FloatingLyrics-windows.zip -Force
+
       - name: 上傳成 Artifact
         uses: actions/upload-artifact@v4
         with:
           name: FloatingLyrics
-          path: dist/FloatingLyrics.exe
+          path: dist/FloatingLyrics-windows.zip
 
       - name: 發布到 Releases（標籤 latest，每次覆蓋）
         if: github.ref == 'refs/heads/main'
@@ -57,4 +65,4 @@ jobs:
         run: |
           gh release delete latest --yes --cleanup-tag 2>$null
           $global:LASTEXITCODE = 0
-          gh release create latest dist/FloatingLyrics.exe --title "最新版 FloatingLyrics.exe" --notes "由 GitHub Actions 自動打包（commit ${{ github.sha }}）"
+          gh release create latest dist/FloatingLyrics-windows.zip --title "最新版 FloatingLyrics" --notes "由 GitHub Actions 自動打包（commit ${{ github.sha }}）"
