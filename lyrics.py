@@ -130,6 +130,8 @@ class Lyrics:
     source: str = ""         # 除錯用：從哪裡找到的
     # 逐字時間（增強型 LRC 才有）：與 lines 一一對應，每行是 [(秒數, 第幾個字開始)]
     marks: list[list[tuple[float, int]]] = field(default_factory=list)
+    # 羅馬拼音（日文歌才有）：與 lines 一一對應，空字串表示這句不需要
+    romaji: list[str] = field(default_factory=list)
 
     @property
     def synced(self) -> bool:

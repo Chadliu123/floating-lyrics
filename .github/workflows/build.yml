@@ -26,30 +26,42 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
-      - name: 打包成單一 exe
-        run: >
-          pyinstaller --noconfirm --onefile --noconsole
-          --name FloatingLyrics
-          --collect-all winrt
-          --exclude-module tkinter
-          main.py
+      # 用「資料夾版」打包（exe + _internal 資料夾）：
+      # 日文詞典有 248 MB，單一 exe 每次啟動都要先解壓，資料夾版則直接讀取，啟動快很多
+      - name: 打包
+        shell: pwsh
+        run: |
+          # fugashi 的 MeCab DLL 放在 site-packages\fugashi.libs，要明確加入
+          $libs = python -c "import fugashi, os; print(os.path.join(os.path.dirname(os.path.dirname(fugashi.__file__)), 'fugashi.libs'))"
+          $extra = @()
+          if (Test-Path $libs) { $extra = @("--add-binary", "$libs\*;fugashi.libs") }
+          pyinstaller --noconfirm --noconsole `
+            --name FloatingLyrics `
+            --collect-all winrt `
+            --collect-all cutlet `
+            --collect-all fugashi `
+            --collect-data unidic_lite `
+            --hidden-import unidic_lite `
+            --exclude-module tkinter `
+            @extra `
+            main.py
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller 失敗" }
 
       - name: 執行 exe 自我檢查（SMTC / Qt 能否載入）
         shell: pwsh
         run: |
-          $p = Start-Process dist\FloatingLyrics.exe -ArgumentList "--selftest" -PassThru
+          $p = Start-Process dist\FloatingLyrics\FloatingLyrics.exe -ArgumentList "--selftest" -PassThru
           if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "selftest 逾時" }
-          Get-Content dist\selftest.txt
+          Get-Content dist\FloatingLyrics\selftest.txt
           if ($p.ExitCode -ne 0) { throw "selftest 失敗，exit code $($p.ExitCode)" }
-          Remove-Item dist\selftest.txt
+          Remove-Item dist\FloatingLyrics\selftest.txt
 
       - name: 壓縮成 zip（瀏覽器對 zip 比較不會跳出「不信任」的下載警告）
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force pkg | Out-Null
-          Copy-Item dist\FloatingLyrics.exe pkg\
-          Copy-Item README.md pkg\說明.md
-          Compress-Archive -Path pkg\* -DestinationPath dist\FloatingLyrics-windows.zip -Force
+          Copy-Item README.md dist\FloatingLyrics\說明.md
+          Compress-Archive -Path dist\FloatingLyrics -DestinationPath dist\FloatingLyrics-windows.zip -Force
+          "{0:N0} MB" -f ((Get-Item dist\FloatingLyrics-windows.zip).Length / 1MB)
 
       - name: 上傳成 Artifact
         uses: actions/upload-artifact@v4

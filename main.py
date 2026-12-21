@@ -16,6 +16,7 @@ from PySide6.QtGui import (QAction, QColor, QFont, QFontMetricsF, QIcon, QPainte
                            QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
+import romaji
 from lyrics import Lyrics, LyricsProvider, app_dir, data_dir
 from media_info import MediaWatcher, NowPlaying
 
@@ -29,6 +30,7 @@ DEFAULT_CONFIG = {
     "locked": False,               # 鎖定 = 滑鼠穿透
     "karaoke": True,               # 卡拉 OK 逐字變色
     "hl_color": 0,                 # 變色顏色，對應 HL_COLORS
+    "romaji": True,                # 日文歌詞加註羅馬拼音
 }
 BG_ALPHAS = [1, 90, 160, 220]      # 0 級用 alpha=1：肉眼看不見，但仍可以被滑鼠點到拖曳
 BG_NAMES = ["全透明", "淡", "中", "深"]
@@ -112,6 +114,11 @@ class LyricsLoader(QObject):
             except Exception as e:     # 任何意外都不能讓程式掛掉
                 print("取得歌詞失敗：", e)
                 ly = Lyrics(source="error")
+            try:
+                # 日文歌：整首一次轉好羅馬拼音（只轉主歌詞，不含附帶的翻譯行）
+                ly.romaji = romaji.romanize_lines([txt.split("\n", 1)[0] for _, txt in ly.lines])
+            except Exception as e:
+                print("羅馬拼音轉換失敗：", e)
             print(f"[歌詞] {np.title} / {np.artist} → {ly.source}，{len(ly.lines)} 行")
             self.loaded.emit(np.key, ly)
         threading.Thread(target=work, daemon=True).start()
@@ -128,6 +135,7 @@ class LyricsWindow(QWidget):
         self.track_key = ""
         self.lyrics: Lyrics | None = None
         self.cur_text, self.next_text = "", ""
+        self.roma_text = ""            # 目前這句的羅馬拼音
         self.sung = None               # 卡拉 OK：目前這句已唱到第幾個字（None = 不變色）
         self.opacity, self.target_opacity = 0.0, 0.0
         self._drag_from: QPoint | None = None
@@ -155,9 +163,17 @@ class LyricsWindow(QWidget):
         f.setBold(bold)
         return f
 
-    def _apply_geometry(self):
+    def _rows(self, with_romaji: bool) -> list[tuple[float, float]]:
+        """每一列的 (字級, 列高)：大字、[羅馬拼音]、下一句"""
         fs = self.cfg["font_size"]
-        h = int(fs * 1.5 + fs * 0.6 * 1.5 + 24)
+        rows = [(fs, fs * 1.5)]
+        if with_romaji and self.cfg["romaji"]:
+            rows.append((fs * 0.55, fs * 0.55 * 1.45))
+        rows.append((fs * 0.6, fs * 0.6 * 1.5))
+        return rows
+
+    def _apply_geometry(self):
+        h = int(sum(hh for _, hh in self._rows(True)) + 16)
         self.resize(self.cfg["width"], h)
         if self.cfg["x"] is None:
             scr = QApplication.primaryScreen().availableGeometry()
@@ -183,10 +199,10 @@ class LyricsWindow(QWidget):
             self.loader.request(np)
 
         if np is None:
-            cur, nxt, sung = "", "", None
+            cur, roma, nxt, sung = "", "", "", None
             self.target_opacity = 0.0             # 沒有媒體 → 淡出
         else:
-            cur, nxt, sung = self.compute_lines(np)
+            cur, roma, nxt, sung = self.compute_lines(np)
             self.target_opacity = 1.0 if np.playing else 0.45   # 暫停 → 變淡
 
         # 淡入淡出
@@ -204,38 +220,48 @@ class LyricsWindow(QWidget):
         # 文字變了、或變色進度前進超過 0.02 個字才重畫，暫停時不會一直重畫
         moved = (sung is None) != (self.sung is None) or (
             sung is not None and abs(sung - self.sung) > 0.02)
-        if (cur, nxt) != (self.cur_text, self.next_text) or moved:
-            self.cur_text, self.next_text, self.sung = cur, nxt, sung
+        if (cur, roma, nxt) != (self.cur_text, self.roma_text, self.next_text) or moved:
+            self.cur_text, self.roma_text, self.next_text, self.sung = cur, roma, nxt, sung
             self.update()
 
-    def compute_lines(self, np: NowPlaying) -> tuple[str, str, float | None]:
-        """回傳 (大字, 小字, 大字已唱到第幾個字；None 表示不變色)"""
+    def compute_lines(self, np: NowPlaying) -> tuple[str, str, str, float | None]:
+        """回傳 (大字, 羅馬拼音, 小字, 大字已唱到第幾個字；None 表示不變色)"""
         title = f"♪ {np.title}" + (f" — {np.artist}" if np.artist else "")
         ly = self.lyrics
         if ly is None:
-            return title, "搜尋歌詞中…", None
+            return title, "", "搜尋歌詞中…", None
         if not ly.synced:
             hint = {"error": "歌詞查詢失敗（網路？）"}.get(
                 ly.source, "僅有純文字歌詞" if ly.plain else "找不到同步歌詞")
-            return title, hint, None
+            return title, "", hint, None
         t = np.position + self.cfg["offset"]
         i = ly.index_at(t)
         cur = ly.lines[i][1] if i >= 0 else title
         sung = ly.sung_chars(i, t) if (self.cfg["karaoke"] and i >= 0) else None
-        # 這句有附帶翻譯 / 拼音（同時間戳的第二行）→ 小字改顯示翻譯
+        # 同時間戳的第二行起是附帶的翻譯或拼音
         main_line, _, sub = cur.partition("\n")
-        sub = "\n".join(x for x in sub.split("\n") if x and x != main_line)
+        subs = [x for x in sub.split("\n") if x and x != main_line]
         if not main_line:
             sung = None                # 空白行（間奏）顯示 ♪，不變色
-        if sub:
-            return main_line, sub.replace("\n", " / "), sung
+
+        # 羅馬拼音：歌詞檔本來就附拼音就用它（人工校對過），否則用自動轉換的
+        roma = ""
+        if self.cfg["romaji"] and i >= 0 and main_line:
+            latin = [x for x in subs if romaji.is_romaji(x)]
+            if latin:
+                roma = latin[0]
+                subs.remove(latin[0])
+            elif i < len(ly.romaji):
+                roma = ly.romaji[i]
+        if subs:                       # 還有翻譯 → 小字顯示翻譯
+            return main_line, roma, " / ".join(subs), sung
         # 否則小字顯示下一句（跳過空白行，只取主歌詞）
         nxt = ""
         for _, txt in ly.lines[i + 1:]:
             if txt:
                 nxt = txt.split("\n", 1)[0]
                 break
-        return (main_line or "♪"), nxt, sung
+        return (main_line or "♪"), roma, nxt, sung
 
     def on_lyrics_loaded(self, key: str, ly: Lyrics):
         if key == self.track_key:      # 避免舊歌的結果蓋掉新歌
@@ -254,15 +280,24 @@ class LyricsWindow(QWidget):
         p.setBrush(QColor(15, 15, 20, alpha))
         p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 14, 14)
 
-        fs = self.cfg["font_size"]
         pad = 20
-        cur_h = fs * 1.5
-        self._draw_text(p, self.cur_text or "", QRectF(pad, 8, r.width() - 2 * pad, cur_h),
-                        fs, True, QColor(255, 255, 255),
-                        sung=self.sung, hl=QColor(HL_COLORS[self.cfg["hl_color"] % len(HL_COLORS)][1]))
-        self._draw_text(p, self.next_text or "",
-                        QRectF(pad, 8 + cur_h, r.width() - 2 * pad, fs * 0.6 * 1.5),
-                        fs * 0.6, False, QColor(255, 255, 255, 150))
+        w = r.width() - 2 * pad
+        rows = self._rows(bool(self.roma_text))
+        y = (r.height() - sum(hh for _, hh in rows)) / 2      # 整組垂直置中
+        hl = QColor(HL_COLORS[self.cfg["hl_color"] % len(HL_COLORS)][1])
+        texts = [self.cur_text or ""] + ([self.roma_text] if len(rows) == 3 else []) + [self.next_text or ""]
+        for n, ((size, hh), text) in enumerate(zip(rows, texts)):
+            box = QRectF(pad, y, w, hh)
+            if n == 0:                                   # 目前這句：大字、卡拉 OK 變色
+                self._draw_text(p, text, box, size, True, QColor(255, 255, 255), sung=self.sung, hl=hl)
+            elif len(rows) == 3 and n == 1:              # 羅馬拼音：依大字的進度等比例變色
+                sung = None
+                if self.sung is not None and self.cur_text:
+                    sung = len(text) * min(1.0, self.sung / len(self.cur_text))
+                self._draw_text(p, text, box, size, False, QColor(255, 255, 255, 215), sung=sung, hl=hl)
+            else:                                        # 下一句 / 翻譯：小字、淡色
+                self._draw_text(p, text, box, size, False, QColor(255, 255, 255, 150))
+            y += hh
 
     def _draw_text(self, p: QPainter, text: str, box: QRectF, size: float, bold: bool,
                    color: QColor, sung: float | None = None, hl: QColor | None = None):
@@ -340,6 +375,8 @@ class LyricsWindow(QWidget):
         act("卡拉 OK 逐字變色", lambda on: self.set_cfg("karaoke", bool(on)), checked=c["karaoke"])
         act(f"變色顏色：{HL_COLORS[c['hl_color'] % len(HL_COLORS)][0]}（點擊切換）",
             lambda: self.set_cfg("hl_color", (c["hl_color"] + 1) % len(HL_COLORS)))
+        act("日文加註羅馬拼音" + ("" if romaji.available() else "（無法使用）"),
+            self.toggle_romaji, checked=c["romaji"])
         m.addSeparator()
         act(f"歌詞提早 0.5 秒（偏移 {c['offset']:+.1f}s）", lambda: self.change_offset(+0.5))
         act("歌詞延後 0.5 秒", lambda: self.change_offset(-0.5))
@@ -358,6 +395,12 @@ class LyricsWindow(QWidget):
         self._apply_geometry()
         save_config(self.cfg)
         self.update()
+
+    def toggle_romaji(self, on):
+        self.cfg["romaji"] = bool(on)
+        self.cfg["x"], self.cfg["y"] = self.x(), self.y()
+        self._apply_geometry()         # 拼音列會改變視窗高度
+        self.set_cfg("romaji", bool(on))
 
     def set_cfg(self, key: str, value):
         self.cfg[key] = value
@@ -445,6 +488,12 @@ def selftest() -> int:
     except Exception as e:
         ok = False
         lines.append(f"Qt FAIL: {e!r}")
+    r = romaji.to_romaji("君の名は")
+    if r.startswith("kimi"):
+        lines.append(f"Romaji OK: 君の名は → {r}")
+    else:
+        ok = False
+        lines.append(f"Romaji FAIL: {r!r} ({romaji._error})")
     lines.append("RESULT: " + ("PASS" if ok else "FAIL"))
     with open(os.path.join(app_dir(), "selftest.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")

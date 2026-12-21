@@ -13,6 +13,7 @@
 | `main.py` | 懸浮視窗、右鍵選單、系統匣圖示、設定存檔 |
 | `media_info.py` | 讀取 SMTC、推算目前播放秒數（可單獨執行測試） |
 | `lyrics.py` | 歌名清理、LRCLIB 查詢、LRC 解析、快取（可單獨執行測試） |
+| `romaji.py` | 日文歌詞轉羅馬拼音（可單獨執行測試） |
 | `%APPDATA%\FloatingLyrics\config.json` | 自動產生：位置、字級、背景、時間偏移、鎖定、變色設定 |
 | `%APPDATA%\FloatingLyrics\lyrics_cache.json` | 自動產生：歌詞快取 |
 
@@ -21,7 +22,9 @@
 ## 直接下載（不用裝 Python）
 
 每次推送到 `main` 分支，GitHub Actions 都會在 Windows 上自動打包，並發布到這個 repo 的 **Releases → latest**。
-下載 `FloatingLyrics-windows.zip`，解壓縮後雙擊 `FloatingLyrics.exe` 即可執行。
+下載 `FloatingLyrics-windows.zip`，**整個解壓縮**後，打開 `FloatingLyrics` 資料夾，雙擊 `FloatingLyrics.exe` 即可執行。
+
+> `FloatingLyrics.exe` 要和旁邊的 `_internal` 資料夾放在一起，不能只把 exe 單獨拿出來。想放桌面的話，請對 exe 按右鍵 →「傳送到 → 桌面（建立捷徑）」。
 
 > 這個 exe 沒有數位簽章，第一次執行時 Windows 可能跳出「Windows 已保護您的電腦」，按「其他資訊 → 仍要執行」即可。
 
@@ -70,11 +73,19 @@ python main.py
   - 字體放大 / 縮小
   - 背景：全透明 → 淡 → 中 → 深（循環切換）
   - 卡拉 OK 逐字變色（開／關）、變色顏色：青 → 粉 → 金 → 綠
+  - 日文加註羅馬拼音（開／關）
   - 歌詞提早 / 延後 0.5 秒、偏移歸零
   - 鎖定位置（滑鼠穿透）：鎖定後點擊會穿過歌詞視窗。**要解鎖請在系統匣的 ♪ 圖示按右鍵**
   - 重新抓取歌詞（刪掉這首歌的快取再查一次）
   - 結束
 - 換歌時自動重抓歌詞；暫停時變淡；沒有媒體時淡出隱藏。
+
+### 日文羅馬拼音
+
+- 用 [cutlet](https://github.com/polm/cutlet)（MeCab 斷詞 + UniDic 詞典）依上下文判斷讀音，例如「君」→ kimi、助詞「は」→ wa。
+- 整首歌有一定比例的句子含假名才算日文歌；中文歌不會出現拼音列。
+- 歌詞檔本身就附羅馬拼音時，優先使用歌詞檔的版本。
+- 自動轉換偶爾會念錯漢字的讀音（尤其是歌詞特有的唸法），這是詞典判斷的限制。
 
 ### 卡拉 OK 逐字變色怎麼算
 
@@ -89,14 +100,15 @@ python main.py
 - **系統匣、高 DPI、淡入淡出**都是內建功能，跨執行緒用 signal 傳資料也比較穩。
 - 缺點是 exe 比較大（約 40–60 MB）。
 
-## 打包成單一 .exe
+## 打包成 exe
 
 ```bat
 pip install pyinstaller
-pyinstaller --noconfirm --onefile --noconsole --name FloatingLyrics --collect-all winrt --exclude-module tkinter main.py
+pyinstaller --noconfirm --noconsole --name FloatingLyrics --collect-all winrt --collect-all cutlet --collect-all fugashi --collect-data unidic_lite --hidden-import unidic_lite --exclude-module tkinter --add-binary ".venv\Lib\site-packages\fugashi.libs\*;fugashi.libs" main.py
 ```
 
-產出在 `dist\FloatingLyrics.exe`。
+產出在 `dist\FloatingLyrics\` 資料夾（`FloatingLyrics.exe` 加上 `_internal`）。
+這裡用「資料夾版」而不是 `--onefile`：日文詞典有 248 MB，單一 exe 每次啟動都要先解壓到暫存資料夾，會慢好幾秒。
 如果打包後抓不到歌曲，先拿掉 `--noconsole` 重新打包，就能從主控台看到錯誤訊息。
 
 ## 常見問題
