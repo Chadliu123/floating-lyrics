@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QApplication, QColorDialog, QMenu, QSystemTrayIcon
 import re
 import time
 
+import autostart
 import romaji
 
 from lyrics import Lyrics, LyricsProvider, app_dir, clean_title, data_dir
@@ -565,6 +566,13 @@ class LyricsWindow(QWidget):
         pick.triggered.connect(self.open_picker)
         m.addAction(pick)
         act("重新抓取歌詞", self.refetch)
+        m.addSeparator()
+        auto = QAction("開機自動啟動", m)
+        auto.setCheckable(True)
+        auto.setEnabled(autostart.supported())
+        auto.setChecked(autostart.is_enabled())
+        auto.triggered.connect(self.toggle_autostart)
+        m.addAction(auto)
         # os.startfile 只開啟程式自己固定的設定資料夾，不含任何外部輸入
         act("開啟設定資料夾",
             lambda: os.startfile(data_dir()) if hasattr(os, "startfile") else None)  # nosec B606
@@ -687,6 +695,15 @@ class LyricsWindow(QWidget):
         self._picker.raise_()
         self._picker.activateWindow()
 
+    def toggle_autostart(self, on: bool):
+        try:
+            autostart.set_enabled(bool(on))
+        except OSError as e:
+            self.notify(f"設定開機自動啟動失敗：{e}", 4000)
+            return
+        self.notify("已開啟開機自動啟動，下次登入 Windows 時會自動執行" if on
+                    else "已關閉開機自動啟動")
+
     def toggle_lock(self):
         """快捷鍵 / 雙擊系統匣圖示：切換鎖定，並跳出提示"""
         self._apply_lock(not self.cfg["locked"])
@@ -780,6 +797,21 @@ def selftest() -> int:
         ok = ok and good
         lines.append(f"Word sync {'OK' if good else 'FAIL'}: {lrc!r} "
                      f"(CSafeLoader={_ly._YamlLoader.__name__})")
+    if autostart.supported():   # 開關各一次，最後恢復原狀
+        try:
+            before = autostart.registered_command()
+            autostart.set_enabled(True)
+            on = autostart.is_enabled() and autostart.registered_command() == autostart.command()
+            autostart.set_enabled(False)
+            off = not autostart.is_enabled()
+            if before is not None:
+                autostart.set_enabled(True)
+            good = on and off
+            ok = ok and good
+            lines.append(f"Autostart {'OK' if good else 'FAIL'}: {autostart.command()}")
+        except OSError as e:
+            ok = False
+            lines.append(f"Autostart FAIL: {e!r}")
     tr = QTranslator()
     lines.append(f"Translation zh_TW loaded: "
                  f"{tr.load('qtbase_zh_TW', QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath))}")
@@ -832,6 +864,10 @@ def main():
         _migrate_old_files()
     except OSError as e:
         print("舊設定搬移失敗：", e)
+    try:
+        autostart.refresh_path()            # 程式搬過位置時，更新開機啟動的路徑
+    except OSError as e:
+        print("更新開機啟動路徑失敗：", e)
     watcher = MediaWatcher()
     watcher.start()
     win = LyricsWindow(load_config(), watcher)

@@ -36,6 +36,7 @@
 | `media_info.py` | 讀取 SMTC、推算目前播放秒數（可單獨執行測試） |
 | `lyrics.py` | 歌名清理、LRCLIB 查詢、LRC 解析、快取（可單獨執行測試） |
 | `lyrics_picker.py` | 「選擇歌詞版本」視窗（手動修正歌詞） |
+| `autostart.py` | 開機自動啟動（寫入目前使用者的登錄檔 Run 機碼） |
 | `romaji.py` | 日文歌詞轉羅馬拼音、詞典下載與驗證（可單獨執行測試） |
 | `requirements-lock.txt` | 打包用的固定套件版本 |
 | `LICENSE`、`THIRD_PARTY_NOTICES.md`、`licenses/` | 本程式授權（MIT）與第三方元件授權 |
@@ -115,6 +116,7 @@ python main.py
     - 找不到 ♪ 圖示？點工作列右下角的「^」展開隱藏的圖示
   - 選擇歌詞版本…（手動修正）：歌詞抓錯時自己挑，見下方「手動修正歌詞」
   - 重新抓取歌詞（刪掉這首歌的快取再查一次；手動選的版本不受影響）
+  - 開機自動啟動：勾選後，登入 Windows 時自動執行（見下方說明）
   - 結束
 - 換歌時自動重抓歌詞；暫停時變淡；沒有媒體時淡出隱藏。
 
@@ -166,6 +168,13 @@ pyinstaller --noconfirm --noconsole --name FloatingLyrics --collect-all winrt --
 
 產出在 `dist\FloatingLyrics\` 資料夾（`FloatingLyrics.exe` 加上 `_internal`）。
 GitHub Actions 打包時還會移除用不到的 Qt 元件（軟體 OpenGL、QML、PDF、網路等），詳見 `.github/workflows/build.yml`。
+
+### 開機自動啟動
+
+- 在右鍵選單（或系統匣 ♪ 圖示的選單）勾選「**開機自動啟動**」，下次登入 Windows 時就會自動執行，沒有播放音樂時視窗會隱藏，只留系統匣圖示。
+- 做法是 Windows 標準的「目前使用者 Run 機碼」（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`），不需要系統管理員權限。也會出現在「設定 → 應用程式 → 啟動」和工作管理員的「啟動應用程式」，在那邊關掉也可以。
+- 把程式資料夾搬到別的位置後，只要從新位置開啟一次，開機啟動的路徑就會自動更新。
+- **要刪除程式前，請先取消勾選**，否則登錄檔會留下一筆指向已刪除檔案的紀錄（無害，但可以在「設定 → 應用程式 → 啟動」看到）。
 
 ## 隱私與資安
 
