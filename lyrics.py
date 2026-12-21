@@ -1,0 +1,262 @@
+"""
+lyrics.py — 從 LRCLIB 取得同步歌詞、解析 LRC、本機快取
+
+流程：
+  1. 清理歌名（去掉 (Official Video)、【MV】、feat. ...）
+  2. /api/get 精確查詢（歌名 + 歌手 + 專輯 + 長度）
+  3. 查不到 → /api/search 模糊搜尋，選長度最接近、且有同步歌詞的結果
+  4. 結果（包含「查無歌詞」）存進 lyrics_cache.json
+
+單獨執行本檔可測試：
+  python lyrics.py "歌名" "歌手" ["專輯"] [長度秒數]
+"""
+
+from __future__ import annotations
+
+import bisect
+import json
+import os
+import re
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+
+import requests
+
+API = "https://lrclib.net/api"
+USER_AGENT = "FloatingLyrics/0.1 (https://github.com/th-ch/youtube-music companion)"
+TIMEOUT = 8                     # 每個 HTTP 請求的逾時秒數
+NOT_FOUND_RETRY = 24 * 3600     # 查無歌詞的快取，一天後才再查一次
+
+
+def app_dir() -> str:
+    """設定檔 / 快取放在程式旁邊（打包成 exe 時放在 exe 旁邊）"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+# ---------------------------------------------------------------------------
+# 歌名清理
+# ---------------------------------------------------------------------------
+# 括號裡出現這些字就整段刪掉
+_JUNK_WORDS = (
+    r"official|video|audio|lyrics?|lyric video|music video|mv|m/v|pv|hd|hq|4k|"
+    r"visualizer|full ver(?:sion)?|remaster(?:ed)?(?: \d{4})?|歌詞|字幕|中字|"
+    r"官方|完整版|高音質|feat\.?|ft\.?|with "
+)
+
+
+def clean_title(title: str, artist: str = "") -> str:
+    t = title
+    # 【MV】、[MV] 這類「全形/方括號」幾乎都是雜訊，直接刪
+    t = re.sub(r"【[^】]*】", " ", t)
+    t = re.sub(r"\[[^\]]*\]", " ", t)
+    # 圓括號：只有內容含雜訊字時才刪（保留像「(Remix)」以外的正常副標也可接受）
+    for l, r in [("(", ")"), ("（", "）"), ("〔", "〕")]:
+        pat = re.escape(l) + r"([^" + re.escape(l + r) + r"]*)" + re.escape(r)
+        t = re.sub(pat, lambda m: " " if re.search(_JUNK_WORDS, m.group(1), re.I) else m.group(0), t)
+    # 「歌名 feat. XXX」→「歌名」
+    t = re.sub(r"\s+(?:feat\.?|ft\.?|featuring)\s+.*$", "", t, flags=re.I)
+    # 「歌手 - 歌名」格式（常見於瀏覽器播 YouTube 影片）
+    if " - " in t:
+        left, right = t.split(" - ", 1)
+        if artist and _norm(artist) and (_norm(artist) in _norm(left) or _norm(left) in _norm(artist)):
+            t = right
+    # 結尾沒加括號的「Official Music Video」「MV」
+    t = re.sub(r"\s*(?:official\s*)?(?:music\s*video|lyric\s*video|video|audio|m/?v)\s*$", "", t, flags=re.I)
+    # 「YOASOBI「アイドル」」「米津玄師『Lemon』」→ 去掉歌手只留引號內的歌名
+    m = re.search(r"[「『](.+?)[」』]", t)
+    if m:
+        rest = _norm(t.replace(m.group(0), " "))
+        if not rest or (artist and (rest in _norm(artist) or _norm(clean_artist(artist)) in rest)):
+            t = m.group(1)
+    # 「歌名 | 節目名稱」→ 只留前段
+    t = re.split(r"\s[|｜]\s", t, maxsplit=1)[0]
+    t = re.sub(r"\s+", " ", t).strip(" -–—_")
+    return t or title.strip()
+
+
+def clean_artist(artist: str) -> str:
+    a = re.sub(r"\s*-\s*Topic$", "", artist, flags=re.I)      # YouTube 自動頻道「XXX - Topic」
+    a = re.sub(r"(VEVO|Official|官方頻道)$", "", a, flags=re.I)
+    # 多位歌手只取第一位，查詢命中率較高
+    a = re.split(r"\s*(?:,|、|&| x | X |feat\.?|ft\.?)\s*", a, maxsplit=1)[0]
+    return a.strip() or artist.strip()
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[\s\W_]+", "", s.lower())
+
+
+# ---------------------------------------------------------------------------
+# LRC 解析
+# ---------------------------------------------------------------------------
+_TS = re.compile(r"\[(\d+):(\d{1,2}(?:[.:]\d{1,3})?)\]")
+
+
+@dataclass
+class Lyrics:
+    lines: list[tuple[float, str]] = field(default_factory=list)  # [(秒數, 文字)]，已排序
+    plain: str = ""          # 只有純文字歌詞時使用
+    source: str = ""         # 除錯用：從哪裡找到的
+
+    @property
+    def synced(self) -> bool:
+        return bool(self.lines)
+
+    def index_at(self, t: float) -> int:
+        """回傳時間 t 對應的歌詞行索引；還沒到第一句時回傳 -1"""
+        times = [x[0] for x in self.lines]
+        return bisect.bisect_right(times, t) - 1
+
+
+def parse_lrc(text: str) -> list[tuple[float, str]]:
+    offset = 0.0
+    m = re.search(r"\[offset:\s*([+-]?\d+)\]", text, re.I)
+    if m:
+        offset = int(m.group(1)) / 1000.0   # LRC 的 offset 單位是毫秒，正值代表歌詞提早
+    out = []
+    for line in text.splitlines():
+        stamps = _TS.findall(line)
+        if not stamps:
+            continue                         # [ar:] [ti:] 之類的資訊標籤略過
+        lyric = _TS.sub("", line).strip()
+        for mm, ss in stamps:
+            sec = int(mm) * 60 + float(ss.replace(":", "."))
+            out.append((max(0.0, sec - offset), lyric))
+    out.sort(key=lambda x: x[0])      # 穩定排序：同時間的行維持原順序
+    # 同一個時間戳有多行（例如原文 + 羅馬拼音 / 翻譯）→ 合併成一句，用換行分隔
+    merged: list[tuple[float, str]] = []
+    for sec, lyric in out:
+        if merged and abs(merged[-1][0] - sec) < 0.01 and merged[-1][1] and lyric:
+            merged[-1] = (merged[-1][0], merged[-1][1] + "\n" + lyric)
+        else:
+            merged.append((sec, lyric))
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# LRCLIB 查詢 + 快取
+# ---------------------------------------------------------------------------
+class LyricsProvider:
+    def __init__(self, cache_path: str | None = None):
+        self.cache_path = cache_path or os.path.join(app_dir(), "lyrics_cache.json")
+        self._lock = threading.Lock()
+        self._session = requests.Session()
+        self._session.headers["User-Agent"] = USER_AGENT
+        try:
+            with open(self.cache_path, encoding="utf-8") as f:
+                self._cache: dict = json.load(f)
+        except (OSError, ValueError):
+            self._cache = {}
+
+    def _save(self):
+        tmp = self.cache_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self._cache, f, ensure_ascii=False)
+        os.replace(tmp, self.cache_path)
+
+    @staticmethod
+    def cache_key(title, artist, duration) -> str:
+        return f"{_norm(title)}|{_norm(artist)}|{round(duration or 0)}"
+
+    def get(self, title: str, artist: str, album: str = "", duration: float = 0) -> Lyrics:
+        key = self.cache_key(title, artist, duration)
+        with self._lock:
+            hit = self._cache.get(key)
+        if hit and (hit.get("synced") or hit.get("plain")
+                    or time.time() - hit.get("ts", 0) < NOT_FOUND_RETRY):
+            return self._to_lyrics(hit, "cache")
+
+        rec = self._fetch(title, artist, album, duration)
+        if rec is None:            # 網路錯誤：不寫入快取，下次換歌回來會再試
+            return Lyrics(source="error")
+        rec["ts"] = time.time()
+        with self._lock:
+            self._cache[key] = rec
+            try:
+                self._save()
+            except OSError as e:
+                print("快取寫入失敗：", e)
+        return self._to_lyrics(rec, rec.get("via", ""))
+
+    @staticmethod
+    def _to_lyrics(rec: dict, source: str) -> Lyrics:
+        return Lyrics(lines=parse_lrc(rec.get("synced") or ""),
+                      plain=rec.get("plain") or "", source=source)
+
+    def _req(self, path: str, params: dict):
+        """回傳 JSON；404 回傳 None；其他錯誤丟出例外"""
+        r = self._session.get(f"{API}/{path}", params=params, timeout=TIMEOUT)
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        return r.json()
+
+    def _fetch(self, title, artist, album, duration) -> dict | None:
+        t, a = clean_title(title, artist), clean_artist(artist)
+        dur = round(duration) if duration else 0
+        try:
+            # 1) 精確查詢
+            attempts = []
+            if album and dur:
+                attempts.append({"track_name": t, "artist_name": a, "album_name": album, "duration": dur})
+            if dur:
+                attempts.append({"track_name": t, "artist_name": a, "duration": dur})
+            for p in attempts:
+                d = self._req("get", p)
+                if d and (d.get("syncedLyrics") or d.get("plainLyrics")) and not d.get("instrumental"):
+                    return self._rec(d, "get")
+
+            # 2) 模糊搜尋：先用欄位搜尋，再用 q= 全文搜尋
+            results = []
+            for p in ({"track_name": t, "artist_name": a}, {"q": f"{t} {a}"}, {"q": t}):
+                results = self._req("search", p) or []
+                if any(x.get("syncedLyrics") for x in results):
+                    break
+            best = self._choose(results, dur)
+            if best:
+                return self._rec(best, "search")
+            return {"synced": "", "plain": "", "via": "notfound"}
+        except (requests.RequestException, ValueError) as e:
+            print("LRCLIB 查詢失敗：", e)
+            return None
+
+    @staticmethod
+    def _choose(results: list, dur: int):
+        """有同步歌詞優先，其次長度差距最小；長度差超過 15 秒視為不同版本"""
+        def k(x):
+            diff = abs((x.get("duration") or 0) - dur) if dur else 0
+            return (not x.get("syncedLyrics"), diff)
+        cands = [x for x in results if (x.get("syncedLyrics") or x.get("plainLyrics"))]
+        if dur:
+            cands = [x for x in cands if abs((x.get("duration") or 0) - dur) <= 15]
+        return min(cands, key=k, default=None)
+
+    @staticmethod
+    def _rec(d: dict, via: str) -> dict:
+        return {"synced": d.get("syncedLyrics") or "", "plain": d.get("plainLyrics") or "",
+                "via": via, "id": d.get("id"),
+                "match": f"{d.get('trackName')} / {d.get('artistName')} / {d.get('duration')}s"}
+
+
+# ---------------------------------------------------------------------------
+# 單獨執行：查一首歌並印出結果
+# ---------------------------------------------------------------------------
+if __name__ == "__main__":
+    if len(sys.argv) < 3:
+        print('用法：python lyrics.py "歌名" "歌手" ["專輯"] [長度秒數]')
+        sys.exit(1)
+    title, artist = sys.argv[1], sys.argv[2]
+    album = sys.argv[3] if len(sys.argv) > 3 else ""
+    dur = float(sys.argv[4]) if len(sys.argv) > 4 else 0
+    print("清理後：", clean_title(title, artist), "/", clean_artist(artist))
+    t0 = time.time()
+    ly = LyricsProvider().get(title, artist, album, dur)
+    print(f"來源：{ly.source}，耗時 {time.time() - t0:.2f}s，同步歌詞 {len(ly.lines)} 行")
+    for sec, txt in ly.lines[:10]:
+        print(f"  [{int(sec // 60):02d}:{sec % 60:05.2f}] {txt}")
+    if not ly.synced and ly.plain:
+        print("（只有純文字歌詞）\n" + ly.plain[:300])
