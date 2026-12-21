@@ -15,6 +15,8 @@
 | `lyrics.py` | 歌名清理、LRCLIB 查詢、LRC 解析、快取（可單獨執行測試） |
 | `romaji.py` | 日文歌詞轉羅馬拼音、詞典下載與驗證（可單獨執行測試） |
 | `requirements-lock.txt` | 打包用的固定套件版本 |
+| `LICENSE`、`THIRD_PARTY_NOTICES.md`、`licenses/` | 本程式授權（MIT）與第三方元件授權 |
+| `tools/collect_licenses.py` | 打包時收集各套件的授權檔 |
 | `%APPDATA%\FloatingLyrics\config.json` | 自動產生：位置、字級、背景、時間偏移、鎖定、變色設定 |
 | `%APPDATA%\FloatingLyrics\lyrics_cache.json` | 自動產生：歌詞快取 |
 
@@ -151,3 +153,11 @@ Get-FileHash FloatingLyrics-windows.zip
 - **秒數不準 / 歌詞早晚了一點**：用右鍵選單的 ±0.5 秒調整，偏移量會存進設定檔。
 - **抓不到歌曲**：執行 `python media_info.py` 看看來源清單裡有沒有你的播放器。瀏覽器需要開啟「硬體媒體按鍵處理」（Chrome 預設開啟）。
 - **找不到歌詞**：LRCLIB 是社群資料庫，冷門歌曲可能沒有。查無結果會快取一天，要馬上重試請用「重新抓取歌詞」。
+
+## 授權
+
+- 本程式以 [MIT 授權](LICENSE) 釋出：可以自由使用、修改、散布，包括商業用途，只要保留著作權與授權聲明。
+- 發布的 zip 內含 Qt（LGPL-3.0）、MeCab（BSD）等第三方元件，各自的授權見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，
+  授權全文收錄在 zip 內的 `licenses` 資料夾。
+- 歌詞來自 LRCLIB，於執行時查詢，本程式不散布任何歌詞；歌詞著作權屬於各權利人。
+

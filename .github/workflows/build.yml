@@ -94,6 +94,9 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "selftest 失敗，exit code $($p.ExitCode)" }
           Remove-Item dist\FloatingLyrics\selftest.txt
 
+      - name: 收集授權檔（本程式 MIT、第三方元件授權全文）
+        run: python tools/collect_licenses.py dist/FloatingLyrics/licenses
+
       - name: 壓縮成 zip 並計算 SHA-256
         shell: pwsh
         run: |
