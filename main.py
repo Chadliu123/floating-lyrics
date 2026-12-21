@@ -767,6 +767,19 @@ def selftest() -> int:
     else:
         ok = False
         lines.append(f"Romaji FAIL: {r!r} ({romaji._error})")
+    import lyrics as _ly
+    if _ly.yaml is None:
+        ok = False
+        lines.append("YAML FAIL: PyYAML 沒有打包進來")
+    else:
+        lrc, word = _ly.enhance_synced({
+            "syncedLyrics": "[00:01.00]ab",
+            "lyricsfile": "lines:\n- text: ab\n  start_ms: 1000\n  end_ms: 1500\n  words:\n"
+                          "  - text: a\n    start_ms: 1000\n  - text: b\n    start_ms: 1200\n"})
+        good = word and "<00:01.20>b" in lrc
+        ok = ok and good
+        lines.append(f"Word sync {'OK' if good else 'FAIL'}: {lrc!r} "
+                     f"(CSafeLoader={_ly._YamlLoader.__name__})")
     tr = QTranslator()
     lines.append(f"Translation zh_TW loaded: "
                  f"{tr.load('qtbase_zh_TW', QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath))}")

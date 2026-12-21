@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QHBoxLayout, QHeaderV
                                QLineEdit, QPlainTextEdit, QPushButton, QSplitter,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
+import romaji
 from lyrics import LyricsProvider, clean_artist, clean_title, parse_lrc
 from media_info import NowPlaying
 
@@ -26,9 +27,30 @@ def _mmss(sec) -> str:
     return f"{sec // 60}:{sec % 60:02d}"
 
 
+def first_line_time(result: dict) -> float | None:
+    """第一句歌詞的開始時間（比對前奏長短用）"""
+    for t, txt in parse_lrc(result.get("syncedLyrics") or ""):
+        if txt.strip():
+            return t
+    return None
+
+
+def _alt_titles(title: str) -> tuple[str, ...]:
+    """片假名歌名再用羅馬拼音搜一次：LRCLIB 上同一首歌常有人用英文名上傳（オリオン → Orion）"""
+    if not any("\u30a0" <= c <= "\u30ff" for c in title):
+        return ()
+    try:
+        if romaji.dictionary_ready():
+            r = romaji.to_romaji(title)
+            return (r,) if r else ()
+    except Exception:   # 羅馬拼音只是加分，失敗就算了
+        pass
+    return ()
+
+
 def preview_text(result: dict) -> str:
     """預覽用文字：同步歌詞顯示「分:秒  歌詞」，否則顯示純文字"""
-    synced = result.get("syncedLyrics") or ""
+    synced = result.get("_lrc") or result.get("syncedLyrics") or ""
     if synced:
         lines = parse_lrc(synced)
         if lines:
@@ -42,7 +64,7 @@ class _Bridge(QObject):
 
 
 class LyricsPicker(QDialog):
-    COLS = ["歌名", "歌手", "專輯", "長度", "歌詞"]
+    COLS = ["歌名", "歌手", "專輯", "長度", "第一句", "歌詞"]
 
     def __init__(self, provider: LyricsProvider, np: NowPlaying, on_change, parent: QWidget | None = None):
         super().__init__(parent)
@@ -98,6 +120,7 @@ class LyricsPicker(QDialog):
         h.setSectionResizeMode(2, QHeaderView.Stretch)
         h.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         h.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        h.setSectionResizeMode(5, QHeaderView.ResizeToContents)
         self.table.itemSelectionChanged.connect(self._on_select)
         self.table.cellDoubleClicked.connect(lambda *_: self.apply())
 
@@ -162,7 +185,7 @@ class LyricsPicker(QDialog):
 
         def work():
             try:
-                res, err = provider.search(title, artist, dur), ""
+                res, err = provider.search(title, artist, dur, _alt_titles(title)), ""
             except (requests.RequestException, ValueError) as e:
                 res, err = [], f"查詢失敗：{e.__class__.__name__}，請檢查網路後再試"
             try:
@@ -189,29 +212,39 @@ class LyricsPicker(QDialog):
             if dur and d:
                 diff = round(d - dur)
                 length += "（相同）" if diff == 0 else f"（{diff:+d} 秒）"
-            kind = "同步" if x.get("syncedLyrics") else "純文字"
+            kind = "逐字同步" if x.get("_word") else "同步" if x.get("syncedLyrics") else "純文字"
+            ft = first_line_time(x)
+            first = f"{ft:.1f} 秒" if ft is not None else ""
             name = str(x.get("trackName") or "")
             if cur_id is not None and x.get("id") == cur_id:
                 name = "✔ " + name      # 目前正在用的這份
                 select_row = r
             album = str(x.get("albumName") or "")
             album = "" if album.lower() in ("null", "none", "-") else album
-            cells = [name, str(x.get("artistName") or ""), album, length, kind]
+            cells = [name, str(x.get("artistName") or ""), album, length, first, kind]
             for c, text in enumerate(cells):
                 it = QTableWidgetItem(text)
                 it.setToolTip(text)
-                if c == 4 and not x.get("syncedLyrics"):
+                if c == 5 and not x.get("syncedLyrics"):
                     it.setForeground(Qt.gray)
                 if c == 3 and dur and d and abs(d - dur) > 15:
                     it.setForeground(Qt.gray)   # 長度差很多，多半是別的版本
                 self.table.setItem(r, c, it)
+        # 只比較長度接近（±3 秒）的版本：同一份音源，前奏卻不同，才值得提醒
+        near = [x for x in results if not dur or abs((x.get("duration") or 0) - dur) <= 3]
+        firsts = [t for t in (first_line_time(x) for x in near) if t is not None]
+        spread = (max(firsts) - min(firsts)) if firsts else 0
         if err:
             self.status.setText(err)
         elif not results:
             self.status.setText("沒有找到結果，試試只輸入歌名，或改用原文 / 英文名稱")
         else:
-            self.status.setText(f"找到 {len(results)} 筆。同步歌詞、長度接近的排在前面；"
-                                "✔ 是目前使用的版本。雙擊或按「套用」即可換上。")
+            msg = (f"找到 {len(results)} 筆。同步歌詞、長度接近的排在前面；"
+                   "✔ 是目前使用的版本。雙擊或按「套用」即可換上。")
+            if spread >= 2:
+                msg += (f"\n注意：各版本第一句的時間不同（{min(firsts):.1f}～{max(firsts):.1f} 秒），"
+                        "請挑和你聽到的前奏長度對得上的那份。")
+            self.status.setText(msg)
         if select_row >= 0:
             self.table.selectRow(select_row)
 

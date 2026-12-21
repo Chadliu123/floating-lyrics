@@ -3,6 +3,7 @@
 PySide6-Essentials==6.12.1
 shiboken6==6.12.1
 requests==2.34.2
+PyYAML==6.0.5
 certifi==2026.11.20
 charset-normalizer==3.5.3
 idna==3.22

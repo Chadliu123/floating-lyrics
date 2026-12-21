@@ -24,13 +24,23 @@ from dataclasses import dataclass, field
 
 import requests
 
+try:                            # LRCLIB 的 lyricsfile 欄位是 YAML（含逐字時間）
+    import yaml
+    _YamlLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+except ImportError:             # 沒裝也能用，只是沒有逐字時間
+    yaml = None
+
 API = "https://lrclib.net/api"
 USER_AGENT = "FloatingLyrics/0.1 (https://github.com/th-ch/youtube-music companion)"
 TIMEOUT = 8                     # 每個 HTTP 請求的逾時秒數
 NOT_FOUND_RETRY = 24 * 3600     # 查無歌詞的快取，一天後才再查一次
 MAX_RESPONSE = 5 * 1024 * 1024  # LRCLIB 單次回應上限 5 MB（正常一首歌只有幾 KB）
 MAX_CACHE_ENTRIES = 3000        # 快取最多保留幾首歌，超過就刪掉最舊的
-CACHE_VERSION = 2               # 快取格式版本；舊版「只有純文字」的紀錄會重查一次
+CACHE_VERSION = 3               # 快取格式版本；舊版的紀錄會在背景重查一次（3：加入逐字時間）
+MAX_LYRICSFILE = 512 * 1024     # lyricsfile（YAML）大小上限
+# 歌名 / 專輯含這些字的多半是別的版本（Remix、英文版、現場版…），自動挑選時排在後面
+_VARIANT = re.compile(r"remix|\blive\b|acoustic|instrumental|\binst\b|off\s*vocal|karaoke|english|"
+                      r"tv\s*size|sped\s*up|slowed|nightcore|\bcover\b|ライブ|カラオケ|英語", re.I)
 
 
 def app_dir() -> str:
@@ -232,6 +242,112 @@ def lyrics_from_lrc(text: str, plain: str = "", source: str = "") -> Lyrics:
 
 
 # ---------------------------------------------------------------------------
+# LRCLIB lyricsfile（YAML）→ 增強型 LRC
+# ---------------------------------------------------------------------------
+def _fmt_ts(ms: int) -> str:
+    cs = max(0, int(round(ms / 10)))
+    return f"{cs // 6000:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
+
+
+def _lf_lines(lyricsfile) -> list[dict]:
+    """解析 lyricsfile，回傳格式正確的行 [{"text","start","end","words":[(ms,文字)]}]；失敗回傳 []"""
+    if yaml is None or not isinstance(lyricsfile, str) or not lyricsfile or len(lyricsfile) > MAX_LYRICSFILE:
+        return []
+    try:
+        doc = yaml.load(lyricsfile, Loader=_YamlLoader)  # nosec B506  (_YamlLoader 一定是 SafeLoader)
+    except Exception:   # YAML 格式錯誤（yaml.YAMLError 以外也可能丟 ValueError 等）
+        return []
+    raw = doc.get("lines") if isinstance(doc, dict) else None
+    if not isinstance(raw, list) or len(raw) > 2000:
+        return []
+    out = []
+    for ln in raw:
+        if not isinstance(ln, dict):
+            return []
+        text, start, end = ln.get("text"), ln.get("start_ms"), ln.get("end_ms")
+        if not isinstance(text, str) or not isinstance(start, int):
+            return []
+        words = []
+        ws = ln.get("words")
+        if isinstance(ws, list) and len(ws) <= 500:
+            for w in ws:
+                if isinstance(w, dict) and isinstance(w.get("text"), str) and isinstance(w.get("start_ms"), int):
+                    words.append((w["start_ms"], w["text"]))
+            if words and "".join(t for _, t in words).strip() != text.strip():
+                words = []          # 逐字拼起來和整句對不上 → 不用逐字
+        out.append({"text": text, "start": start, "end": end if isinstance(end, int) and end > start else None,
+                    "words": words})
+    return out
+
+
+def enhance_synced(d: dict) -> tuple[str, bool]:
+    """
+    用 LRCLIB 回傳的 lyricsfile 補強 syncedLyrics：
+      - 有逐字時間 → 轉成增強型 LRC（<mm:ss.xx> 逐字標記），卡拉 OK 照每個字變色
+      - 只有每句結束時間 → 在句尾加上結束標記，變色進度不必用猜的
+    lyricsfile 必須和 syncedLyrics 逐句對得上（文字相同、時間相近）才採用：
+    LRCLIB 上偶爾有人把別的版本（例如英文版）的逐字資料混進來。
+    回傳 (LRC 文字, 是否有逐字時間)
+    """
+    synced = d.get("syncedLyrics") or ""
+    if not synced:
+        return "", False
+    lf = _lf_lines(d.get("lyricsfile"))
+    if not lf:
+        return synced, False
+    allx = parse_lrc(synced)
+    base = [(t, x) for t, x in allx if x.strip()]
+    lfx = [x for x in lf if x["text"].strip()]
+    if not base or len(base) != len(lfx):
+        return synced, False
+    ok = sum(1 for (t, x), f in zip(base, lfx)
+             if _norm(x.split("\n", 1)[0]) == _norm(f["text"]) and abs(t - f["start"] / 1000) < 1.0)
+    if ok < len(base) * 0.9:
+        return synced, False
+    out, has_words = [], False
+    starts = sorted({g["start"] for g in lf})
+    pairs = iter(lfx)
+    for t, x in allx:
+        if not x.strip():
+            out.append(f"[{_fmt_ts(t * 1000)}]")        # 空白行（間奏）照樣保留
+            continue
+        f = next(pairs)
+        main, *subs = x.split("\n")
+        ts = _fmt_ts(f["start"])
+        if f["words"] and _norm(main) == _norm(f["text"]):
+            has_words = True
+            body = "".join(f"<{_fmt_ts(ms)}>{w}" for ms, w in f["words"])
+        else:
+            body = main
+        # 句尾時間：很多上傳者的 end 只是「下一句開始」自動填的，那不是真的唱完時間，不採用
+        k = bisect.bisect_right(starts, f["start"])
+        nxt = starts[k] if k < len(starts) else None
+        if f["end"] and (nxt is None or f["end"] < nxt - 50):
+            body += f"<{_fmt_ts(f['end'])}>"
+        out.append(f"[{ts}]{body}")
+        out += [f"[{ts}]{sub}" for sub in subs]      # 同時間的翻譯 / 拼音行照樣保留
+    return "\n".join(out), has_words
+
+
+def is_variant(d: dict, query_title: str) -> bool:
+    """這筆結果是不是別的版本（Remix、英文版…）；查詢的歌名本身就有這些字時不算"""
+    names = f"{d.get('trackName') or ''} {d.get('albumName') or ''}"
+    found = {m.lower() for m in _VARIANT.findall(names)}
+    if found - {m.lower() for m in _VARIANT.findall(query_title or "")}:
+        return True
+    # 日文歌名、歌詞卻完全沒有假名 → 多半是英文版 / 翻譯版（例如 オリオン 搜到 Orion 英文版）
+    if _has_kana(query_title or ""):
+        text = d.get("syncedLyrics") or d.get("plainLyrics") or ""
+        if text and not _has_kana(text):
+            return True
+    return False
+
+
+def _has_kana(s: str) -> bool:
+    return any("\u3040" <= c <= "\u30ff" for c in s)
+
+
+# ---------------------------------------------------------------------------
 # LRCLIB 查詢 + 快取
 # ---------------------------------------------------------------------------
 class LyricsProvider:
@@ -277,13 +393,17 @@ class LyricsProvider:
         # 有同步歌詞的快取一律採用；純文字 / 查無的紀錄只採用新版存的（舊版查詢邏輯可能漏掉同步歌詞）
         if hit and hit.get("pinned"):          # 使用者手動選的版本最優先
             return self._to_lyrics(hit, "manual")
-        if hit and (hit.get("synced") or (hit.get("v", 1) >= CACHE_VERSION and (
-                hit.get("plain") or time.time() - hit.get("ts", 0) < NOT_FOUND_RETRY))):
+        if hit and hit.get("v", 1) >= CACHE_VERSION and (
+                hit.get("synced") or hit.get("plain") or time.time() - hit.get("ts", 0) < NOT_FOUND_RETRY):
             return self._to_lyrics(hit, "cache")
 
         rec = self._fetch(title, artist, album, duration)
         if rec is None:            # 網路錯誤：不寫入快取，下次換歌回來會再試
+            if hit and (hit.get("synced") or hit.get("plain")):
+                return self._to_lyrics(hit, "cache")     # 舊版快取先頂著用
             return Lyrics(source="error")
+        if hit and hit.get("synced") and not rec.get("synced"):
+            rec = hit              # 重查反而沒找到同步歌詞：保留原本的
         rec["ts"] = time.time()
         rec["v"] = CACHE_VERSION
         with self._lock:
@@ -295,7 +415,8 @@ class LyricsProvider:
         return self._to_lyrics(rec, rec.get("via", ""))
 
     # ---- 手動修正歌詞 ----
-    def search(self, title: str, artist: str = "", duration: float = 0) -> list[dict]:
+    def search(self, title: str, artist: str = "", duration: float = 0,
+               alt_titles: tuple[str, ...] = ()) -> list[dict]:
         """給「選擇歌詞版本」視窗用：回傳 LRCLIB 的候選清單（有同步歌詞、長度接近的排前面）。
         title / artist 是使用者輸入的關鍵字，不做清理。網路錯誤會丟出例外。"""
         t, a = title.strip(), artist.strip()
@@ -307,6 +428,10 @@ class LyricsProvider:
         params.append({"q": f"{t} {a}".strip()})
         if t and a:
             params.append({"q": t})
+        for alt in alt_titles:           # 例如片假名歌名的羅馬拼音（オリオン → Orion）
+            alt = alt.strip()
+            if alt and _norm(alt) != _norm(t):
+                params.append({"q": f"{alt} {a}".strip()})
         results, seen = [], set()
         for p in params:
             for x in self._req("search", p) or []:
@@ -315,13 +440,16 @@ class LyricsProvider:
                 if not (x.get("syncedLyrics") or x.get("plainLyrics")):
                     continue
                 seen.add(x.get("id"))
+                x["_lrc"], x["_word"] = enhance_synced(x)
                 results.append(x)
-        dur = round(duration) if duration else 0
+        return sorted(results, key=lambda x: self._rank(x, round(duration or 0), t))[:100]
 
-        def k(x):
-            diff = abs((x.get("duration") or 0) - dur) if dur else 0
-            return (not x.get("syncedLyrics"), diff)
-        return sorted(results, key=k)[:100]
+    @staticmethod
+    def _rank(x: dict, dur: int, query_title: str):
+        """排序用：同步歌詞 > 不是 Remix 等別的版本 > 長度相差 2 秒內 > 有逐字時間 > 長度差"""
+        diff = abs((x.get("duration") or 0) - dur) if dur else 0
+        word = x["_word"] if "_word" in x else enhance_synced(x)[1]
+        return (not x.get("syncedLyrics"), is_variant(x, query_title), diff > 2, not word, diff)
 
     def current_record(self, title, artist, duration) -> dict | None:
         """這首歌目前快取的紀錄（看目前用的是哪一份、是不是手動選的）"""
@@ -397,7 +525,7 @@ class LyricsProvider:
                     if x.get("id") not in seen:
                         seen.add(x.get("id"))
                         results.append(x)
-                best = self._choose(results, dur)
+                best = self._choose(results, dur, t)
                 if best and best.get("syncedLyrics"):
                     return self._rec(best, "search")
 
@@ -412,11 +540,10 @@ class LyricsProvider:
             return None
 
     @staticmethod
-    def _choose(results: list, dur: int):
-        """有同步歌詞優先，其次長度差距最小；長度差超過 15 秒視為不同版本"""
+    def _choose(results: list, dur: int, query_title: str = ""):
+        """有同步歌詞優先，避開 Remix 等別的版本，其次長度接近、有逐字時間；長度差超過 15 秒視為不同版本"""
         def k(x):
-            diff = abs((x.get("duration") or 0) - dur) if dur else 0
-            return (not x.get("syncedLyrics"), diff)
+            return LyricsProvider._rank(x, dur, query_title)
         cands = [x for x in results if (x.get("syncedLyrics") or x.get("plainLyrics"))]
         if dur:
             cands = [x for x in cands if abs((x.get("duration") or 0) - dur) <= 15]
@@ -424,7 +551,8 @@ class LyricsProvider:
 
     @staticmethod
     def _rec(d: dict, via: str) -> dict:
-        return {"synced": d.get("syncedLyrics") or "", "plain": d.get("plainLyrics") or "",
+        lrc, word = (d["_lrc"], d["_word"]) if "_lrc" in d else enhance_synced(d)
+        return {"synced": lrc, "plain": d.get("plainLyrics") or "", "word": word,
                 "via": via, "id": d.get("id"),
                 "match": f"{d.get('trackName')} / {d.get('artistName')} / {d.get('duration')}s"}
 

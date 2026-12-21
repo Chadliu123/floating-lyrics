@@ -18,6 +18,7 @@ folder of the zip (collected automatically at build time by `tools/collect_licen
 | PyInstaller bootloader | GPL-2.0-or-later，附 bootloader 例外條款 | https://github.com/pyinstaller/pyinstaller |
 | pywinrt（winrt-runtime、winrt-Windows.*） | MIT | https://github.com/pywinrt/pywinrt |
 | requests | Apache-2.0 | https://github.com/psf/requests |
+| PyYAML | MIT | https://github.com/yaml/pyyaml |
 | urllib3 | MIT | https://github.com/urllib3/urllib3 |
 | certifi | MPL-2.0 | https://github.com/certifi/python-certifi |
 | idna | BSD-3-Clause | https://github.com/kjd/idna |

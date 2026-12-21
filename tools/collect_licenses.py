@@ -27,7 +27,7 @@ PACKAGES = [
     "winrt-runtime", "winrt-Windows.Foundation", "winrt-Windows.Foundation.Collections",
     "winrt-Windows.Media.Control", "winrt-Windows.Storage.Streams",
     "requests", "urllib3", "certifi", "idna", "charset-normalizer",
-    "cutlet", "fugashi", "jaconv", "mojimoji", "typing-extensions",
+    "PyYAML", "cutlet", "fugashi", "jaconv", "mojimoji", "typing-extensions",
 ]
 _LICENSE_FILE = re.compile(r"(LICEN[CS]E|COPYING|NOTICE|AUTHORS)", re.I)
 

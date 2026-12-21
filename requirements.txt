@@ -1,6 +1,8 @@
 # 執行所需套件（從原始碼執行用；打包時使用 requirements-lock.txt 的固定版本）
 PySide6-Essentials>=6.6
 requests>=2.31
+# 解析 LRCLIB 的 lyricsfile（逐字時間）
+PyYAML>=6.0
 # Windows SMTC（WinRT）綁定；只在 Windows 安裝
 winrt-runtime>=2.0; sys_platform == "win32"
 winrt-Windows.Media.Control>=2.0; sys_platform == "win32"
