@@ -220,6 +220,9 @@ def to_romaji(text: str) -> str:
         return ""
     with _lock:                                  # MeCab Tagger 不保證多執行緒安全
         r = k.romaji(text, capitalize=False)
+    # cutlet 遇到詞典裡沒有的字（例如日文歌裡夾雜的中文句子）會輸出「?」，這種句子寧可不顯示拼音
+    if r.count("?") > text.count("?") + text.count("？"):
+        return ""
     r = re.sub(r"\s+([?!,.。、？！])", r"\1", r)   # 標點前面不要空格
     return re.sub(r"\s+", " ", r).strip()
 

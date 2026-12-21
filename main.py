@@ -17,7 +17,10 @@ from PySide6.QtGui import (QAction, QColor, QFont, QFontMetricsF, QIcon, QPainte
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
 import romaji
-from lyrics import Lyrics, LyricsProvider, app_dir, data_dir
+import re
+import time
+
+from lyrics import Lyrics, LyricsProvider, app_dir, clean_title, data_dir
 from media_info import MediaWatcher, NowPlaying
 
 CONFIG_PATH = os.path.join(data_dir(), "config.json")
@@ -31,9 +34,14 @@ DEFAULT_CONFIG = {
     "karaoke": True,               # 卡拉 OK 逐字變色
     "hl_color": 0,                 # 變色顏色，對應 HL_COLORS
     "romaji": True,                # 日文歌詞加註羅馬拼音
+    "fit_bg": True,                # 背景貼合文字寬度（False = 固定為視窗寬度）
+    "song_info": 1,                # 歌名列：0 不顯示、1 換歌時顯示幾秒、2 一直顯示
 }
 BG_ALPHAS = [1, 90, 160, 220]      # 0 級用 alpha=1：肉眼看不見，但仍可以被滑鼠點到拖曳
 BG_NAMES = ["全透明", "淡", "中", "深"]
+SONG_INFO_MODES = ["不顯示", "換歌時", "一直顯示"]
+SONG_INFO_SECONDS = 6.0            # 「換歌時」模式顯示幾秒（最後 1 秒淡出）
+PAD_X, PAD_Y = 22, 8               # 背景框內的左右、上下留白
 HL_COLORS = [("青", "#5FD8FF"), ("粉", "#FF7EB9"), ("金", "#FFD25E"), ("綠", "#7CF0A0")]
 FONT_FAMILIES = ["Microsoft JhengHei UI", "Microsoft JhengHei", "Yu Gothic UI",
                  "Meiryo", "Segoe UI", "Noto Sans CJK TC", "sans-serif"]
@@ -70,6 +78,7 @@ def _sanitize(data) -> dict:
     cfg["offset"] = max(-30.0, min(30.0, float(cfg["offset"])))
     cfg["bg_level"] %= len(BG_ALPHAS)
     cfg["hl_color"] %= len(HL_COLORS)
+    cfg["song_info"] %= len(SONG_INFO_MODES)
     for k in ("x", "y"):
         if cfg[k] is not None and abs(cfg[k]) > 100_000:
             cfg[k] = None
@@ -197,6 +206,11 @@ class LyricsWindow(QWidget):
         self.lyrics: Lyrics | None = None
         self.cur_text, self.next_text = "", ""
         self.roma_text = ""            # 目前這句的羅馬拼音
+        self.info_text = ""            # 歌名列「♪ 歌名 — 歌手」
+        self.info_alpha = 0.0          # 歌名列透明度（換歌時模式會淡出）
+        self._info_key, self._info_since = "", 0.0
+        self.box = QRectF()            # 背景框目前位置（動畫中）
+        self.box_target = QRectF()     # 背景框目標位置
         self.sung = None               # 卡拉 OK：目前這句已唱到第幾個字（None = 不變色）
         self.opacity, self.target_opacity = 0.0, 0.0
         self._drag_from: QPoint | None = None
@@ -224,18 +238,63 @@ class LyricsWindow(QWidget):
         f.setBold(bold)
         return f
 
-    def _rows(self, with_romaji: bool) -> list[tuple[float, float]]:
-        """每一列的 (字級, 列高)：大字、[羅馬拼音]、下一句"""
+    def _rows(self) -> list[tuple[str, float, float, str]]:
+        """目前要顯示的每一列：(種類, 字級, 列高, 文字)"""
         fs = self.cfg["font_size"]
-        rows = [(fs, fs * 1.5)]
-        if with_romaji and self.cfg["romaji"]:
-            rows.append((fs * 0.55, fs * 0.55 * 1.45))
-        rows.append((fs * 0.6, fs * 0.6 * 1.5))
+        rows = []
+        if self.info_text:
+            rows.append(("info", fs * 0.42, fs * 0.42 * 1.55, self.info_text))
+        rows.append(("cur", fs, fs * 1.5, self.cur_text or ""))
+        if self.roma_text:
+            rows.append(("roma", fs * 0.55, fs * 0.55 * 1.45, self.roma_text))
+        rows.append(("next", fs * 0.6, fs * 0.6 * 1.5, self.next_text or ""))
         return rows
 
+    def _max_height(self) -> float:
+        """所有列都出現時的高度（視窗本身用這個大小，背景框再依內容縮放）"""
+        fs = self.cfg["font_size"]
+        h = fs * 1.5 + fs * 0.6 * 1.5 + 2 * PAD_Y
+        if self.cfg["song_info"]:
+            h += fs * 0.42 * 1.55
+        if self.cfg["romaji"]:
+            h += fs * 0.55 * 1.45
+        return h
+
+    def _text_width(self, text: str, size: float, bold: bool) -> float:
+        return QFontMetricsF(self.font_for(size, bold)).horizontalAdvance(text) + size / 4.5  # 含描邊
+
+    def _update_box_target(self):
+        """依目前文字算出背景框的目標大小（置中）"""
+        rows = self._rows()
+        W, H = self.width(), self.height()
+        h = sum(r[2] for r in rows) + 2 * PAD_Y
+        if self.cfg["fit_bg"]:
+            content = max(self._text_width(t, size, kind == "cur") for kind, size, _, t in rows)
+            w = min(W - 2, max(content + 2 * PAD_X, self.cfg["font_size"] * 6))
+        else:
+            w = W - 2
+        self.box_target = QRectF((W - w) / 2, (H - h) / 2, w, h)
+
+    def _animate_box(self) -> bool:
+        """背景框往目標平滑移動；有變化時回傳 True"""
+        if self.box.isNull():
+            self.box = QRectF(self.box_target)
+            return True
+        cur = [self.box.x(), self.box.y(), self.box.width(), self.box.height()]
+        tgt = [self.box_target.x(), self.box_target.y(), self.box_target.width(), self.box_target.height()]
+        if all(abs(a - b) < 0.5 for a, b in zip(cur, tgt)):
+            if cur != tgt:
+                self.box = QRectF(self.box_target)
+                return True
+            return False
+        nxt = [a + (b - a) * 0.3 for a, b in zip(cur, tgt)]
+        self.box = QRectF(*nxt)
+        return True
+
     def _apply_geometry(self):
-        h = int(sum(hh for _, hh in self._rows(True)) + 16)
+        h = int(self._max_height() + 2)
         self.resize(self.cfg["width"], h)
+        self.box = QRectF()            # 大小改變後，背景框直接跳到新位置
         if self.cfg["x"] is None:
             scr = QApplication.primaryScreen().availableGeometry()
             self.move(scr.center().x() - self.width() // 2, scr.bottom() - h - 60)
@@ -252,6 +311,9 @@ class LyricsWindow(QWidget):
     # ------------------------------------------------------------------ 每格更新
     def tick(self):
         np = self.watcher.get()
+
+        if np is not None and np.key != self._info_key:
+            self._info_key, self._info_since = np.key, time.monotonic()   # 換歌：歌名列重新計時
 
         if np is not None and np.key != self.track_key:
             # 換歌 → 重新抓歌詞
@@ -281,9 +343,31 @@ class LyricsWindow(QWidget):
         # 文字變了、或變色進度前進超過 0.02 個字才重畫，暫停時不會一直重畫
         moved = (sung is None) != (self.sung is None) or (
             sung is not None and abs(sung - self.sung) > 0.02)
-        if (cur, roma, nxt) != (self.cur_text, self.roma_text, self.next_text) or moved:
+        info, info_alpha = self.compute_info(np, cur)
+        changed = (cur, roma, nxt, info) != (self.cur_text, self.roma_text, self.next_text, self.info_text)
+        if changed or moved or abs(info_alpha - self.info_alpha) > 0.02:
             self.cur_text, self.roma_text, self.next_text, self.sung = cur, roma, nxt, sung
+            self.info_text, self.info_alpha = info, info_alpha
+            if changed:
+                self._update_box_target()
             self.update()
+        if self._animate_box():
+            self.update()
+
+    def compute_info(self, np: NowPlaying | None, cur: str) -> tuple[str, float]:
+        """歌名列的文字與透明度"""
+        mode = self.cfg["song_info"]
+        if np is None or mode == 0 or (cur or "").startswith("♪ "):
+            return "", 0.0             # 大字已經在顯示歌名時，不重複顯示
+        alpha = 1.0
+        if mode == 1:
+            left = SONG_INFO_SECONDS - (time.monotonic() - self._info_since)
+            if left <= 0:
+                return "", 0.0
+            alpha = min(1.0, left)     # 最後 1 秒淡出
+        title = clean_title(np.title, np.artist)
+        artist = re.sub(r"\s*-\s*Topic$", "", np.artist, flags=re.I)
+        return "♪ " + title + (f" — {artist}" if artist else ""), alpha
 
     def compute_lines(self, np: NowPlaying) -> tuple[str, str, str, float | None]:
         """回傳 (大字, 羅馬拼音, 小字, 大字已唱到第幾個字；None 表示不變色)"""
@@ -337,21 +421,23 @@ class LyricsWindow(QWidget):
         r = QRectF(self.rect())
 
         alpha = BG_ALPHAS[self.cfg["bg_level"] % len(BG_ALPHAS)]
+        if self.box.isNull():
+            self._update_box_target()
+            self.box = QRectF(self.box_target)
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(15, 15, 20, alpha))
-        p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 14, 14)
+        p.drawRoundedRect(self.box, 14, 14)
 
-        pad = 20
-        w = r.width() - 2 * pad
-        rows = self._rows(bool(self.roma_text))
-        y = (r.height() - sum(hh for _, hh in rows)) / 2      # 整組垂直置中
+        w = r.width() - 2 * PAD_X      # 文字可用寬度（太長會自動縮小）
+        y = self.box.y() + PAD_Y
         hl = QColor(HL_COLORS[self.cfg["hl_color"] % len(HL_COLORS)][1])
-        texts = [self.cur_text or ""] + ([self.roma_text] if len(rows) == 3 else []) + [self.next_text or ""]
-        for n, ((size, hh), text) in enumerate(zip(rows, texts)):
-            box = QRectF(pad, y, w, hh)
-            if n == 0:                                   # 目前這句：大字、卡拉 OK 變色
+        for kind, size, hh, text in self._rows():
+            box = QRectF(PAD_X, y, w, hh)
+            if kind == "info":                           # 歌名：最小字、淡色
+                self._draw_text(p, text, box, size, False, QColor(255, 255, 255, int(170 * self.info_alpha)))
+            elif kind == "cur":                          # 目前這句：大字、卡拉 OK 變色
                 self._draw_text(p, text, box, size, True, QColor(255, 255, 255), sung=self.sung, hl=hl)
-            elif len(rows) == 3 and n == 1:              # 羅馬拼音：依大字的進度等比例變色
+            elif kind == "roma":                         # 羅馬拼音：依大字的進度等比例變色
                 sung = None
                 if self.sung is not None and self.cur_text:
                     sung = len(text) * min(1.0, self.sung / len(self.cur_text))
@@ -398,7 +484,7 @@ class LyricsWindow(QWidget):
 
     # ------------------------------------------------------------------ 拖曳
     def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton:
+        if e.button() == Qt.LeftButton and self.box.contains(e.position()):
             self._drag_from = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
 
     def mouseMoveEvent(self, e):
@@ -436,6 +522,8 @@ class LyricsWindow(QWidget):
         act("卡拉 OK 逐字變色", lambda on: self.set_cfg("karaoke", bool(on)), checked=c["karaoke"])
         act(f"變色顏色：{HL_COLORS[c['hl_color'] % len(HL_COLORS)][0]}（點擊切換）",
             lambda: self.set_cfg("hl_color", (c["hl_color"] + 1) % len(HL_COLORS)))
+        act("背景貼合文字寬度", lambda on: self.set_cfg("fit_bg", bool(on)), checked=c["fit_bg"])
+        act(f"顯示歌名：{SONG_INFO_MODES[c['song_info']]}（點擊切換）", self.cycle_song_info)
         act("日文加註羅馬拼音" + ("（無法使用）" if not romaji.available() else
                                "" if romaji.dictionary_ready() else
                                f"（首次需下載約 {romaji.DICT_SIZE_MB} MB 詞典）"),
@@ -472,9 +560,17 @@ class LyricsWindow(QWidget):
     def notify(self, text: str, ms: int = 2500):
         self.tray.showMessage("懸浮歌詞", text, QSystemTrayIcon.Information, ms)
 
+    def cycle_song_info(self):
+        self.cfg["song_info"] = (self.cfg["song_info"] + 1) % len(SONG_INFO_MODES)
+        self._info_since = time.monotonic()      # 切換後立刻看得到效果
+        self.cfg["x"], self.cfg["y"] = self.x(), self.y()
+        self._apply_geometry()                   # 歌名列會改變最大高度
+        self.set_cfg("song_info", self.cfg["song_info"])
+
     def set_cfg(self, key: str, value):
         self.cfg[key] = value
         save_config(self.cfg)
+        self._update_box_target()
         self.sung = -1.0               # 強制下一格重畫
         self.update()
 
