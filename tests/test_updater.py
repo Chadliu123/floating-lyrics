@@ -3,6 +3,7 @@ import io
 import json
 import os
 import zipfile
+from urllib.parse import urlparse
 
 import pytest
 import requests
@@ -56,8 +57,10 @@ def release(data=GOOD, **over):
 @pytest.fixture
 def fake_github(monkeypatch):
     state = {"api": Resp(200, json.dumps(release()).encode()), "dl": Resp(200, GOOD)}
+    # 假的 GitHub：依網址的主機名稱分辨「查詢版本」和「下載檔案」
     monkeypatch.setattr(requests.Session, "get",
-                        lambda self, url, **k: state["api"] if "api.github.com" in url else state["dl"])
+                        lambda self, url, **k: state["api"] if urlparse(url).hostname == "api.github.com"
+                        else state["dl"])
     return state
 
 
@@ -99,6 +102,23 @@ def test_check_http_errors(fake_github, code, msg):
     fake_github["api"] = Resp(code)
     with pytest.raises(U.UpdateError, match=msg):
         U.check()
+
+
+@pytest.mark.parametrize("url", [
+    "https://github.com.evil.example.com/x.zip",       # 主機名稱只是「開頭像」github.com
+    "https://evil.example.com/github.com/x.zip",       # github.com 出現在路徑裡
+    "https://evil.example.com/?u=https://github.com/",  # github.com 出現在參數裡
+    "https://github.com@evil.example.com/x.zip",       # 帳號欄位偽裝
+    "http://github.com/x.zip",                          # 不是 HTTPS
+])
+def test_check_url_rejects_lookalikes(url):
+    with pytest.raises(U.UpdateError, match="允許"):
+        U._check_url(url)
+
+
+def test_check_url_accepts_github():
+    U._check_url("https://github.com/Chadliu123/floating-lyrics/releases/download/latest/a.zip")
+    U._check_url("https://release-assets.githubusercontent.com/x")
 
 
 def test_download_tampered(fake_github):
