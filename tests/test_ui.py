@@ -123,3 +123,85 @@ def test_romaji_pure_functions():
     assert romaji.is_japanese(["君の名は", "夢ならば", "どれほど"])
     assert not romaji.is_japanese(["告白氣球", "塞納河畔"])
     assert romaji.is_romaji("kimi no na wa") and not romaji.is_romaji("Hello world")
+
+
+# ---------------------------------------------------------------- 自動檢查更新
+INFO = {"version": "9.9.9", "url": "u", "size": 1, "sha256": "0" * 64, "commit": "", "date": "2026-12-22",
+        "page": "p"}
+
+
+def _sync_check(monkeypatch, result, err=""):
+    """把背景執行緒換成同步呼叫，測試比較好寫"""
+    import updater
+    calls = []
+
+    def fake_run(self, signal):
+        calls.append(1)
+        signal.emit(result, err)
+    import main
+    monkeypatch.setattr(main.UpdateController, "_run_check", fake_run)
+    monkeypatch.setattr(updater, "frozen", lambda: True)
+    import build_info
+    monkeypatch.setattr(build_info, "VERSION", "1.1.20")     # 打包版一定有版本號（不是 dev）
+    return calls
+
+
+def test_auto_update_due_logic(win):
+    c = win.updates
+    win.cfg["last_update_check"] = 1000.0
+    assert not c.auto_due(now=1000.0 + 3600)
+    assert c.auto_due(now=1000.0 + 24 * 3600)
+    win.cfg["auto_update"] = False
+    assert not c.auto_due(now=10 ** 10)
+
+
+def test_auto_update_notifies_once_and_click_offers(win, monkeypatch):
+    calls = _sync_check(monkeypatch, INFO)
+    shown, offered = [], []
+    monkeypatch.setattr(win, "notify", lambda text, ms=2500, on_click=None: shown.append((text, on_click)))
+    monkeypatch.setattr(win.updates, "_on_checked", lambda info, err: offered.append(info))
+    win.cfg.update(auto_update=True, last_update_check=0.0, notified_version="")
+    win.updates.auto_check()
+    assert calls and "9.9.9" in shown[-1][0] and win.cfg["notified_version"] == "9.9.9"
+    assert "更新到 v9.9.9" in [a.text() for a in win.build_menu().actions()][-4]
+    shown[-1][1]()                                   # 點通知 → 進入詢問更新
+    assert offered == [INFO]
+    win.updates.busy = False
+    win.cfg["last_update_check"] = 0.0
+    n = len(shown)
+    win.updates.auto_check()                         # 同一版不再重複通知
+    assert len(shown) == n
+    win.updates.auto_check()                         # 未滿 24 小時：根本不檢查
+    assert len(calls) == 2
+
+
+def test_auto_update_silent_on_error_and_latest(win, monkeypatch):
+    shown = []
+    monkeypatch.setattr(win, "notify", lambda *a, **k: shown.append(a))
+    win.cfg.update(auto_update=True, last_update_check=0.0)
+    _sync_check(monkeypatch, None, "連不上 GitHub")
+    win.updates.auto_check()
+    win.cfg["last_update_check"] = 0.0
+    _sync_check(monkeypatch, dict(INFO, version="0.0.1"))
+    win.updates.auto_check()
+    assert shown == [] and win.updates.available is None
+
+
+def test_message_click_action(win):
+    hits = []
+    win.notify("a", on_click=lambda: hits.append(1))
+    win._on_message_clicked()
+    win._on_message_clicked()                        # 點過就清掉
+    win.notify("b")
+    win._on_message_clicked()
+    assert hits == [1]
+
+
+def test_sanitize_update_fields():
+    import time
+
+    import main
+    c = main._sanitize({"notified_version": "../../x", "last_update_check": time.time() + 10 ** 7})
+    assert c["notified_version"] == "" and c["last_update_check"] == 0.0
+    c = main._sanitize({"notified_version": "1.1.30", "auto_update": False})
+    assert c["notified_version"] == "1.1.30" and c["auto_update"] is False

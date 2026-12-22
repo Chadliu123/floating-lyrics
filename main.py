@@ -47,7 +47,13 @@ DEFAULT_CONFIG = {
     "romaji": True,                # 日文歌詞加註羅馬拼音
     "fit_bg": True,                # 背景貼合文字寬度（False = 固定為視窗寬度）
     "song_info": 1,                # 歌名列：0 不顯示、1 換歌時顯示幾秒、2 一直顯示
+    "auto_update": True,           # 自動檢查更新（每 24 小時最多一次，只通知、不自動下載）
+    "last_update_check": 0.0,      # 上次自動檢查更新的時間（Unix 秒）
+    "notified_version": "",        # 已經通知過的新版本（同一版只通知一次）
 }
+AUTO_UPDATE_DELAY_MS = 60_000      # 啟動後等 1 分鐘再檢查（不拖慢開機、等網路連上）
+AUTO_UPDATE_INTERVAL = 24 * 3600   # 兩次自動檢查至少間隔 24 小時
+_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
 BG_ALPHAS = [1, 90, 160, 220]      # 0 級用 alpha=1：肉眼看不見，但仍可以被滑鼠點到拖曳
 BG_NAMES = ["全透明", "淡", "中", "深"]
 SONG_INFO_MODES = ["不顯示", "換歌時", "一直顯示"]
@@ -82,6 +88,8 @@ def _sanitize(data) -> dict:
             ok = v is None or (isinstance(v, int) and not isinstance(v, bool))
         elif isinstance(default, bool):
             ok = isinstance(v, bool)
+        elif k == "notified_version":               # 版本號：只接受 1.2.3 格式
+            ok = isinstance(v, str) and (v == "" or bool(_VERSION_RE.fullmatch(v)))
         elif isinstance(default, str):              # 顏色：只接受 #RRGGBB
             ok = isinstance(v, str) and (v == "" or bool(_HEX.fullmatch(v)))
         elif isinstance(default, int):
@@ -101,6 +109,9 @@ def _sanitize(data) -> dict:
     if not cfg["text_color"]:
         cfg["text_color"] = DEFAULT_CONFIG["text_color"]
     cfg["song_info"] %= len(SONG_INFO_MODES)
+    cfg["last_update_check"] = float(cfg["last_update_check"])
+    if not 0 <= cfg["last_update_check"] <= time.time() + 86400:   # 時間異常（例如改過系統時鐘）
+        cfg["last_update_check"] = 0.0
     for k in ("x", "y"):
         if cfg[k] is not None and abs(cfg[k]) > 100_000:
             cfg[k] = None
@@ -570,7 +581,8 @@ class LyricsWindow(QWidget):
         m.addSeparator()
         act("設定…", self.open_settings)
         m.addSeparator()
-        act("檢查更新…", self.updates.check)
+        new = self.updates.available
+        act(f"更新到 v{new['version']}…（有新版）" if new else "檢查更新…", self.updates.check)
         act(f"關於懸浮歌詞（{version_text()}）", self.show_about)
         m.addSeparator()
         act("結束", QApplication.quit)
@@ -602,8 +614,15 @@ class LyricsWindow(QWidget):
         if on and self.lyrics is not None and not self.lyrics.romaji:
             self.track_key = ""        # 下一格重新載入這首歌
 
-    def notify(self, text: str, ms: int = 2500):
+    def notify(self, text: str, ms: int = 2500, on_click=None):
+        """系統匣通知；on_click：使用者點這則通知時要做的事"""
+        self._notify_action = on_click
         self.tray.showMessage("懸浮歌詞", text, QSystemTrayIcon.Information, ms)
+
+    def _on_message_clicked(self):
+        action, self._notify_action = getattr(self, "_notify_action", None), None
+        if action is not None:
+            action()
 
     def set_song_info(self, mode: int):
         self.cfg["song_info"] = int(mode) % len(SONG_INFO_MODES)
@@ -749,6 +768,7 @@ class LyricsWindow(QWidget):
         self.tray = QSystemTrayIcon(QIcon(pm), self)
         self.tray.setToolTip(f"懸浮歌詞 {version_text()}\n右鍵：選單\n雙擊或 Ctrl+Alt+L：鎖定／解鎖")
         self.tray.activated.connect(self._on_tray_activated)
+        self.tray.messageClicked.connect(self._on_message_clicked)
         # 每次打開都重建選單，讓勾選狀態、數值保持最新
         self._tray_menu = QMenu()
         self._tray_menu.aboutToShow.connect(self._refresh_tray_menu)
@@ -784,6 +804,7 @@ def _top_box(icon, title: str, text: str, buttons=QMessageBox.Ok) -> QMessageBox
 class UpdateController(QObject):
     """右鍵選單「檢查更新」：查版本 → 詢問 → 下載（進度條）→ 交給新版完成更新"""
     checked = Signal(object, str)        # (版本資訊 dict 或 None, 錯誤訊息)
+    auto_checked = Signal(object, str)   # 自動檢查的結果
     progress = Signal(int, int)          # (已下載, 總大小)
     ready = Signal(str, str)             # (新版資料夾, 錯誤訊息)
 
@@ -792,25 +813,72 @@ class UpdateController(QObject):
         self.win = win
         self.busy = False
         self._cancel = False
+        self.available: dict | None = None    # 自動檢查發現的新版
         self.dialog: QProgressDialog | None = None
+        # 自動檢查更新：啟動 1 分鐘後檢查一次，之後每小時看看是否已滿 24 小時
+        self.auto_timer = QTimer(self, interval=3600_000, timeout=self.auto_check)
+        if updater.frozen():
+            QTimer.singleShot(AUTO_UPDATE_DELAY_MS, self.auto_check)
+            self.auto_timer.start()
         self.checked.connect(self._on_checked)
+        self.auto_checked.connect(self._on_auto_checked)
         self.progress.connect(self._on_progress)
         self.ready.connect(self._on_ready)
 
     def check(self):
+        """手動檢查（右鍵選單）"""
         if self.busy:
             return
         self.busy = True
         self.win.notify("正在檢查更新…", 1500)
+        self._run_check(self.checked)
 
+    def _run_check(self, signal):
         def work():
             try:
-                self.checked.emit(updater.check(), "")
+                signal.emit(updater.check(), "")
             except updater.UpdateError as e:
-                self.checked.emit(None, str(e))
+                signal.emit(None, str(e))
             except Exception as e:      # 任何意外都不能讓程式掛掉
-                self.checked.emit(None, f"檢查更新失敗：{e!r}")
+                signal.emit(None, f"檢查更新失敗：{e!r}")
         threading.Thread(target=work, daemon=True).start()
+
+    def auto_due(self, now: float | None = None) -> bool:
+        cfg = self.win.cfg
+        now = time.time() if now is None else now
+        return bool(cfg["auto_update"]) and now - cfg["last_update_check"] >= AUTO_UPDATE_INTERVAL
+
+    def auto_check(self):
+        """背景自動檢查：有新版只跳通知，不打斷使用者；失敗只寫記錄檔"""
+        if self.busy or not self.auto_due():
+            return
+        self.win.cfg["last_update_check"] = time.time()
+        save_config(self.win.cfg)
+        print("[更新] 自動檢查更新")
+        self._run_check(self.auto_checked)
+
+    def _on_auto_checked(self, info, err: str):
+        if err:
+            print("[更新] 自動檢查失敗：", err)
+            return
+        if not updater.is_newer(info["version"], build_info.VERSION):
+            print(f"[更新] 已是最新版本 {version_text()}")
+            return
+        self.available = info
+        print(f"[更新] 發現新版本 v{info['version']}")
+        if self.win.cfg["notified_version"] == info["version"]:
+            return                      # 這一版已經通知過，只在選單顯示
+        self.win.cfg["notified_version"] = info["version"]
+        save_config(self.win.cfg)
+        self.win.notify(f"有新版本 v{info['version']}（目前 {version_text()}）\n點這則通知即可更新",
+                        10000, on_click=self.offer)
+
+    def offer(self):
+        """點了「有新版本」的通知：直接進入詢問是否更新的步驟"""
+        if self.busy or self.available is None:
+            return
+        self.busy = True
+        self._on_checked(self.available, "")
 
     def _on_checked(self, info, err: str):
         if err:
@@ -818,7 +886,9 @@ class UpdateController(QObject):
             _top_box(QMessageBox.Warning, "檢查更新", err).exec()
             return
         cur = version_text()
-        if not updater.is_newer(info["version"], build_info.VERSION) and build_info.VERSION != "dev":
+        newer = updater.is_newer(info["version"], build_info.VERSION)
+        self.available = info if newer else None
+        if not newer and build_info.VERSION != "dev":
             self.busy = False
             _top_box(QMessageBox.Information, "檢查更新",
                      f"目前已是最新版本（{cur}）。").exec()

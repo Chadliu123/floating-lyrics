@@ -137,6 +137,9 @@ class SettingsDialog(QDialog):
         self.autostart = self._check("開機自動啟動", autostart.is_enabled(), win.toggle_autostart)
         self.autostart.setEnabled(autostart.supported())
         f.addRow(self.autostart)
+        self.auto_update = self._check("自動檢查更新（每天最多一次；有新版只跳通知，不會自動下載）",
+                                       c["auto_update"], lambda on: win.set_cfg("auto_update", on))
+        f.addRow(self.auto_update)
         self.locked = self._check("鎖定位置（滑鼠穿透，Ctrl+Alt+L 切換）", c["locked"],
                                   lambda on: win._apply_lock(on))
         f.addRow(self.locked)
