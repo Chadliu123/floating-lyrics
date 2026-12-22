@@ -751,7 +751,7 @@ class LyricsWindow(QWidget):
         p.drawText(pm.rect(), Qt.AlignCenter, "♪")
         p.end()
         self.tray = QSystemTrayIcon(QIcon(pm), self)
-        self.tray.setToolTip("懸浮歌詞\n右鍵：選單\n雙擊或 Ctrl+Alt+L：鎖定／解鎖")
+        self.tray.setToolTip(f"懸浮歌詞 {version_text()}\n右鍵：選單\n雙擊或 Ctrl+Alt+L：鎖定／解鎖")
         self.tray.activated.connect(self._on_tray_activated)
         # 每次打開都重建選單，讓勾選狀態、數值保持最新
         self._tray_menu = QMenu()
