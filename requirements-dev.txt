@@ -1,0 +1,7 @@
+# 開發與自動化測試用（不會打包進 exe）
+pytest==9.2.0
+iniconfig==2.3.0
+packaging==26.3
+pluggy==1.6.0
+Pygments==2.21.0
+colorama==0.4.6

@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (QApplication, QColorDialog, QLabel, QMenu, QMessa
 import re
 import time
 
+import applog
 import autostart
 import build_info
 import updater
@@ -28,6 +29,8 @@ import romaji
 from lyrics import Lyrics, LyricsProvider, app_dir, clean_title, data_dir
 from lyrics_picker import LyricsPicker
 from media_info import MediaWatcher, NowPlaying
+from settings_dialog import SettingsDialog
+from song_offsets import SongOffsets
 
 CONFIG_PATH = os.path.join(data_dir(), "config.json")
 DEFAULT_CONFIG = {
@@ -221,6 +224,8 @@ class LyricsWindow(QWidget):
         self.loader.loaded.connect(self.on_lyrics_loaded)
         self.loader.notice.connect(self.notify)
         self.updates = UpdateController(self)
+        self.offsets = SongOffsets()           # 每首歌各自的時間偏移
+        self._settings: SettingsDialog | None = None
 
         self.track_key = ""
         self.lyrics: Lyrics | None = None
@@ -341,6 +346,7 @@ class LyricsWindow(QWidget):
             self.track_key = np.key
             self.lyrics = None
             self.loader.request(np)
+            self._sync_settings()
 
         if np is None:
             cur, roma, nxt, sung = "", "", "", None
@@ -400,7 +406,7 @@ class LyricsWindow(QWidget):
             hint = {"error": "歌詞查詢失敗（網路？）"}.get(
                 ly.source, "僅有純文字歌詞" if ly.plain else "找不到同步歌詞")
             return title, "", hint, None
-        t = np.position + self.cfg["offset"]
+        t = np.position + self.cfg["offset"] + self.offsets.get(np.title, np.artist, np.duration)
         i = ly.index_at(t)
         cur = ly.lines[i][1] if i >= 0 else title
         sung = ly.sung_chars(i, t) if (self.cfg["karaoke"] and i >= 0) else None
@@ -546,23 +552,14 @@ class LyricsWindow(QWidget):
             a.triggered.connect(fn)
             m.addAction(a)
 
-        act(f"字體放大（目前 {c['font_size']}）", lambda: self.change_font(+2))
-        act("字體縮小", lambda: self.change_font(-2))
-        act(f"背景：{BG_NAMES[c['bg_level'] % len(BG_NAMES)]}（點擊切換）", self.cycle_bg)
-        act("卡拉 OK 逐字變色", lambda on: self.set_cfg("karaoke", bool(on)), checked=c["karaoke"])
-        self._color_menu(m, "變色顏色", "hl_rgb", HL_COLORS)
-        self._color_menu(m, "文字顏色", "text_color", TEXT_COLORS)
-        self._width_menu(m)
-        act("背景貼合文字寬度", lambda on: self.set_cfg("fit_bg", bool(on)), checked=c["fit_bg"])
-        act(f"顯示歌名：{SONG_INFO_MODES[c['song_info']]}（點擊切換）", self.cycle_song_info)
-        act("日文加註羅馬拼音" + ("（無法使用）" if not romaji.available() else
-                               "" if romaji.dictionary_ready() else
-                               f"（首次需下載約 {romaji.DICT_SIZE_MB} MB 詞典）"),
-            self.toggle_romaji, checked=c["romaji"])
-        m.addSeparator()
-        act(f"歌詞提早 0.5 秒（偏移 {c['offset']:+.1f}s）", lambda: self.change_offset(+0.5))
-        act("歌詞延後 0.5 秒", lambda: self.change_offset(-0.5))
-        act("偏移歸零", lambda: self.change_offset(None))
+        np = self.watcher.get()
+        so = self.song_offset()
+        for text, d in ((f"這首歌提早 0.5 秒（目前 {so:+.1f}s）", +0.5), ("這首歌延後 0.5 秒", -0.5),
+                        ("這首歌偏移歸零", None)):
+            a = QAction(text, m)
+            a.setEnabled(np is not None)
+            a.triggered.connect(lambda _=False, d=d: self.change_offset(d))
+            m.addAction(a)
         m.addSeparator()
         act("鎖定位置（滑鼠穿透）　Ctrl+Alt+L", lambda on: self._apply_lock(on), checked=c["locked"])
         pick = QAction("選擇歌詞版本…（手動修正）", m)
@@ -571,53 +568,13 @@ class LyricsWindow(QWidget):
         m.addAction(pick)
         act("重新抓取歌詞", self.refetch)
         m.addSeparator()
-        auto = QAction("開機自動啟動", m)
-        auto.setCheckable(True)
-        auto.setEnabled(autostart.supported())
-        auto.setChecked(autostart.is_enabled())
-        auto.triggered.connect(self.toggle_autostart)
-        m.addAction(auto)
-        # os.startfile 只開啟程式自己固定的設定資料夾，不含任何外部輸入
-        act("開啟設定資料夾",
-            lambda: os.startfile(data_dir()) if hasattr(os, "startfile") else None)  # nosec B606
+        act("設定…", self.open_settings)
         m.addSeparator()
         act("檢查更新…", self.updates.check)
         act(f"關於懸浮歌詞（{version_text()}）", self.show_about)
         m.addSeparator()
         act("結束", QApplication.quit)
         return m
-
-    def _color_menu(self, m: QMenu, title: str, key: str, presets):
-        """顏色子選單：預設色（顯示色塊）+ 自訂"""
-        cur = self.cfg[key].upper()
-        names = {h.upper(): n for n, h in presets}
-        sub = m.addMenu(f"{title}：{names.get(cur, '自訂')}")
-        for name, hexv in presets:
-            sw = QPixmap(14, 14)
-            sw.fill(QColor(hexv))
-            a = sub.addAction(QIcon(sw), name)
-            a.setCheckable(True)
-            a.setChecked(hexv.upper() == cur)
-            a.triggered.connect(lambda _=False, v=hexv: self.set_cfg(key, v))
-        sub.addSeparator()
-        a = sub.addAction("自訂…")
-        a.triggered.connect(lambda: self.pick_color(key, title))
-
-    def pick_color(self, key: str, title: str):
-        c = QColorDialog.getColor(QColor(self.cfg[key]), None, f"懸浮歌詞 — {title}")
-        if c.isValid():
-            self.set_cfg(key, c.name().upper())
-
-    def _width_menu(self, m: QMenu):
-        sub = m.addMenu(f"視窗寬度：{self.cfg['width']}")
-        for w in WIDTH_PRESETS:
-            a = sub.addAction(f"{w}")
-            a.setCheckable(True)
-            a.setChecked(w == self.cfg["width"])
-            a.triggered.connect(lambda _=False, v=w: self.set_width(v))
-        sub.addSeparator()
-        sub.addAction("加寬 100").triggered.connect(lambda: self.set_width(self.cfg["width"] + 100))
-        sub.addAction("縮窄 100").triggered.connect(lambda: self.set_width(self.cfg["width"] - 100))
 
     def set_width(self, w: int):
         """改變視窗（最大）寬度，以視窗中心為基準，位置不會跳"""
@@ -630,8 +587,8 @@ class LyricsWindow(QWidget):
         save_config(self.cfg)
         self.update()
 
-    def change_font(self, d: int):
-        self.cfg["font_size"] = max(12, min(96, self.cfg["font_size"] + d))
+    def set_font_size(self, v: int):
+        self.cfg["font_size"] = max(12, min(96, int(v)))
         self.cfg["x"], self.cfg["y"] = self.x(), self.y()
         self._apply_geometry()
         save_config(self.cfg)
@@ -648,8 +605,8 @@ class LyricsWindow(QWidget):
     def notify(self, text: str, ms: int = 2500):
         self.tray.showMessage("懸浮歌詞", text, QSystemTrayIcon.Information, ms)
 
-    def cycle_song_info(self):
-        self.cfg["song_info"] = (self.cfg["song_info"] + 1) % len(SONG_INFO_MODES)
+    def set_song_info(self, mode: int):
+        self.cfg["song_info"] = int(mode) % len(SONG_INFO_MODES)
         self._info_since = time.monotonic()      # 切換後立刻看得到效果
         self.cfg["x"], self.cfg["y"] = self.x(), self.y()
         self._apply_geometry()                   # 歌名列會改變最大高度
@@ -662,16 +619,54 @@ class LyricsWindow(QWidget):
         self.sung = -1.0               # 強制下一格重畫
         self.update()
 
-    def cycle_bg(self):
-        self.cfg["bg_level"] = (self.cfg["bg_level"] + 1) % len(BG_ALPHAS)
+    def set_bg_level(self, level: int):
+        self.cfg["bg_level"] = int(level) % len(BG_ALPHAS)
         save_config(self.cfg)
         self.update()
 
-    def change_offset(self, d):
-        self.cfg["offset"] = 0.0 if d is None else round(self.cfg["offset"] + d, 1)
+    # ---- 時間偏移：實際偏移 = 基準（設定檔 offset）+ 這首歌的偏移 ----
+    def song_offset(self) -> float:
+        np = self.watcher.get()
+        return self.offsets.get(np.title, np.artist, np.duration) if np else 0.0
+
+    def set_song_offset(self, v: float) -> float:
+        np = self.watcher.get()
+        if np is None:
+            return 0.0
+        return self.offsets.set(np.title, np.artist, np.duration, v)
+
+    def set_global_offset(self, v: float):
+        self.cfg["offset"] = round(max(-30.0, min(30.0, float(v))), 1)
         save_config(self.cfg)
-        self.tray.showMessage("懸浮歌詞", f"時間偏移 {self.cfg['offset']:+.1f} 秒",
-                              QSystemTrayIcon.Information, 1200)
+
+    def change_offset(self, d):
+        """右鍵選單：調整這首歌的偏移（d=None 歸零）"""
+        if self.watcher.get() is None:
+            return
+        v = self.set_song_offset(0.0 if d is None else self.song_offset() + d)
+        base = f"（另有基準偏移 {self.cfg['offset']:+.1f} 秒）" if self.cfg["offset"] else ""
+        self.tray.showMessage("懸浮歌詞", f"這首歌的時間偏移 {v:+.1f} 秒{base}",
+                              QSystemTrayIcon.Information, 1500)
+        self._sync_settings()
+
+    # ---- 設定視窗 ----
+    def open_settings(self):
+        if self._settings is not None:
+            self._settings.raise_()
+            self._settings.activateWindow()
+            return
+        self._settings = SettingsDialog(self)
+        self._settings.destroyed.connect(lambda *_: setattr(self, "_settings", None))
+        self._settings.show()
+        self._settings.raise_()
+        self._settings.activateWindow()
+
+    def _sync_settings(self):
+        if getattr(self, "_settings", None) is not None:
+            try:
+                self._settings.sync()
+            except RuntimeError:       # 視窗剛被關掉
+                self._settings = None
 
     def refetch(self):
         """刪掉這首歌的快取並重查"""
@@ -736,6 +731,7 @@ class LyricsWindow(QWidget):
         if show and self.opacity > 0:
             self.show()                # 改 window flag 後 Qt 會把視窗藏起來，要重新 show
         save_config(self.cfg)
+        self._sync_settings()
 
     # ------------------------------------------------------------------ 系統匣
     def _build_tray(self):
@@ -924,6 +920,7 @@ def selftest() -> int:
         win.paintEvent(None)
         LyricsPicker(win.loader.provider, NowPlaying("selftest", "", "", "", 0, 0, False),
                      lambda _: None).close()
+        SettingsDialog(win).close()
         lines.append(f"Qt OK, fonts={win.font_for(20, False).families()}")
     except Exception as e:
         ok = False
@@ -964,6 +961,16 @@ def selftest() -> int:
         except OSError as e:
             ok = False
             lines.append(f"Autostart FAIL: {e!r}")
+    try:
+        applog.log.info("selftest")
+        for h in applog.log.handlers:
+            h.flush()
+        good = os.path.getsize(applog.log_path()) > 0
+        lines.append(f"Log {'OK' if good else 'FAIL'}: {applog.log_path()}")
+        ok = ok and good
+    except OSError as e:
+        ok = False
+        lines.append(f"Log FAIL: {e!r}")
     lines.append(f"Version: {build_info.VERSION} {build_info.COMMIT[:7]} {build_info.BUILD_DATE}")
     try:   # 更新檢查只記錄結果：發布可能正在進行中
         info = updater.check()
@@ -1001,6 +1008,10 @@ def already_running() -> bool:
 
 
 def main():
+    try:
+        applog.setup()                      # print 與未處理的錯誤都寫進記錄檔
+    except OSError as e:
+        print("記錄檔無法建立：", e)
     if "--selftest" in sys.argv:
         sys.exit(selftest())
     if len(sys.argv) >= 4 and sys.argv[1] == "--finish-update":

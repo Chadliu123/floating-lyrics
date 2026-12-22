@@ -45,8 +45,17 @@ jobs:
           .audit\Scripts\python -m pip install --quiet bandit==1.9.4 pip-audit==2.10.1
           .audit\Scripts\bandit -r . -x ./.git,./.audit -ll
           if ($LASTEXITCODE -ne 0) { throw "bandit 發現中高風險問題" }
-          .audit\Scripts\pip-audit -r requirements-lock.txt --no-deps --progress-spinner off
+          .audit\Scripts\pip-audit -r requirements-lock.txt -r requirements-dev.txt --no-deps --progress-spinner off
           if ($LASTEXITCODE -ne 0) { throw "pip-audit 發現有已知漏洞的套件" }
+
+      # 自動化測試：歌詞解析、版本挑選、快取、更新驗證、設定、介面…（完全不連網）
+      # pytest 只用來跑測試；打包只會收進程式實際 import 的模組，不會包進 exe
+      - name: 自動化測試（pytest）
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          pip install -r requirements-dev.txt
+          python -m pytest -q -p no:cacheprovider tests
 
       # 「資料夾版」打包（exe + _internal 資料夾）：比單一 exe 啟動快，也不會每次解壓到暫存資料夾
       - name: 寫入版本資訊
