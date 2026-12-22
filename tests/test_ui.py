@@ -205,3 +205,15 @@ def test_sanitize_update_fields():
     assert c["notified_version"] == "" and c["last_update_check"] == 0.0
     c = main._sanitize({"notified_version": "1.1.30", "auto_update": False})
     assert c["notified_version"] == "1.1.30" and c["auto_update"] is False
+
+
+def test_settings_shows_last_update_check(win):
+    win.cfg["last_update_check"] = 0.0
+    win.open_settings()
+    assert "還沒有檢查過" in win._settings.last_check.text()
+    win._settings.close()
+    win._settings = None
+    win.cfg["last_update_check"] = 1766400000.0
+    win.open_settings()
+    assert "上次自動檢查：20" in win._settings.last_check.text()
+    win._settings.close()

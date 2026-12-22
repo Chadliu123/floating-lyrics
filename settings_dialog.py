@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QIcon, QPixmap
@@ -140,6 +141,11 @@ class SettingsDialog(QDialog):
         self.auto_update = self._check("自動檢查更新（每天最多一次；有新版只跳通知，不會自動下載）",
                                        c["auto_update"], lambda on: win.set_cfg("auto_update", on))
         f.addRow(self.auto_update)
+        last = c.get("last_update_check") or 0
+        self.last_check = QLabel("　上次自動檢查：" + (time.strftime("%Y-%m-%d %H:%M", time.localtime(last))
+                                                 if last else "還沒有檢查過"))
+        self.last_check.setStyleSheet("color: gray")
+        f.addRow(self.last_check)
         self.locked = self._check("鎖定位置（滑鼠穿透，Ctrl+Alt+L 切換）", c["locked"],
                                   lambda on: win._apply_lock(on))
         f.addRow(self.locked)
