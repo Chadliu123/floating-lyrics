@@ -6,3 +6,6 @@ dist/
 config.json
 lyrics_cache.json
 selftest.txt
+
+# 根目錄的測試截圖（文件用圖放在 docs/）
+/*.png
