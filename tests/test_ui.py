@@ -231,6 +231,7 @@ def test_hard_exit_returns_code(tmp_path):
         "class W:\n"
         "    def get(self): return None\n"
         "w = main.LyricsWindow(dict(main.DEFAULT_CONFIG), W())\n"
+        "main.SettingsDialog(w).close()\n"          # 關閉時自動刪除的視窗：曾造成結束時當機
         "main.hard_exit(7)\n")
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

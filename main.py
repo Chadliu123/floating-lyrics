@@ -11,7 +11,8 @@ import os
 import sys
 import threading
 
-from PySide6.QtCore import QLibraryInfo, QObject, QPoint, QRectF, Qt, QTimer, QTranslator, Signal
+from PySide6.QtCore import (QCoreApplication, QEvent, QLibraryInfo, QObject, QPoint, QRectF, Qt, QTimer,
+                            QTranslator, Signal)
 from PySide6.QtGui import (QAction, QColor, QFont, QFontMetricsF, QIcon, QPainter,
                            QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QApplication, QColorDialog, QLabel, QMenu, QMessageBox, QProgressDialog,
@@ -1103,6 +1104,10 @@ def hard_exit(code: int):
             for tray in w.findChildren(QSystemTrayIcon):
                 tray.hide()             # 不留下「殘影」系統匣圖示
             w.close()
+        # 設成「關閉時自動刪除」的視窗（設定、選擇歌詞版本）在這裡真正刪掉；
+        # 留到程序結束才刪，新版 Windows 會偵測到重複釋放記憶體而強制終止程式
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        app.processEvents()
     logging.shutdown()
     for f in (sys.stdout, sys.stderr):
         try:
