@@ -26,6 +26,7 @@ import autostart
 import fullscreen
 import build_info
 import updater
+import korean
 import romaji
 
 from lyrics import Lyrics, LyricsProvider, app_dir, clean_title, data_dir
@@ -46,7 +47,7 @@ DEFAULT_CONFIG = {
     "hl_color": 0,                 # （舊版）變色顏色的預設編號，新版改用 hl_rgb
     "hl_rgb": "",                  # 卡拉 OK 變色顏色 #RRGGBB（空白 = 依 hl_color 的預設色）
     "text_color": "#FFFFFF",       # 歌詞文字顏色 #RRGGBB
-    "romaji": True,                # 日文歌詞加註羅馬拼音
+    "romaji": True,                # 日文、韓文歌詞加註羅馬拼音
     "fit_bg": True,                # 背景貼合文字寬度（False = 固定為視窗寬度）
     "song_info": 1,                # 歌名列：0 不顯示、1 換歌時顯示幾秒、2 一直顯示
     "hide_fullscreen": True,       # 其他程式全螢幕（遊戲、影片、簡報）時自動隱藏
@@ -222,6 +223,8 @@ class LyricsLoader(QObject):
                         ok = romaji.download_dictionary()
                         self.notice.emit("日文詞典下載完成" if ok else "日文詞典下載失敗，稍後會再試")
                     ly.romaji = romaji.romanize_lines(mains)
+                elif korean.is_korean(mains) and self.want_romaji():
+                    ly.romaji = korean.romanize_lines(mains)     # 韓文照規則轉換，不需要詞典
             except Exception as e:
                 print("羅馬拼音轉換失敗：", e)
             print(f"[歌詞] {np.title} / {np.artist} → {ly.source}，{len(ly.lines)} 行")
@@ -453,7 +456,8 @@ class LyricsWindow(QWidget):
         # 羅馬拼音：歌詞檔本來就附拼音就用它（人工校對過），否則用自動轉換的
         roma = ""
         if self.cfg["romaji"] and i >= 0 and main_line:
-            latin = [x for x in subs if romaji.is_romaji(x)]
+            is_roman = korean.is_roman if korean.has_hangul(main_line) else romaji.is_romaji
+            latin = [x for x in subs if is_roman(x)]
             if latin:
                 roma = latin[0]
                 subs.remove(latin[0])
@@ -1070,6 +1074,12 @@ def selftest() -> int:
     except Exception as e:
         ok = False
         lines.append(f"Fullscreen query FAIL: {e!r}")
+    k = korean.to_roman("같이 있어요")
+    if k == "gachi isseoyo":
+        lines.append(f"Korean OK: {k}")
+    else:
+        ok = False
+        lines.append(f"Korean FAIL: {k!r}")
     lines.append(f"Version: {build_info.VERSION} {build_info.COMMIT[:7]} {build_info.BUILD_DATE}")
     try:   # 更新檢查只記錄結果：發布可能正在進行中
         info = updater.check()

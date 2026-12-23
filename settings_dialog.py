@@ -110,8 +110,8 @@ class SettingsDialog(QDialog):
         self.song_info.currentIndexChanged.connect(win.set_song_info)
         f.addRow("顯示歌名", self.song_info)
         note = ("（無法使用）" if not romaji.available() else "" if romaji.dictionary_ready()
-                else f"（首次需下載約 {romaji.DICT_SIZE_MB} MB 詞典）")
-        self.romaji = self._check("日文歌詞加註羅馬拼音" + note, c["romaji"], win.toggle_romaji)
+                else f"（日文首次需下載約 {romaji.DICT_SIZE_MB} MB 詞典）")
+        self.romaji = self._check("日文、韓文歌詞加註羅馬拼音" + note, c["romaji"], win.toggle_romaji)
         f.addRow(self.romaji)
         self.hide_fs = self._check("其他程式全螢幕時自動隱藏（遊戲、影片、簡報）", c["hide_fullscreen"],
                                    lambda on: win.set_cfg("hide_fullscreen", on))
