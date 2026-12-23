@@ -31,3 +31,38 @@ def no_network(monkeypatch):
     def blocked(*a, **k):
         raise AssertionError("測試不可以連網")
     monkeypatch.setattr(requests.Session, "request", blocked)
+
+
+# ---------------------------------------------------------------- 結束時的清理
+# Windows 上若讓 Python 在結束時自己回收殘留的 Qt 視窗 / 系統匣圖示，回收順序不固定，
+# 偶爾會在 Qt 的 C++ 解構階段當掉（測試早已全部跑完，但程序回傳錯誤碼）。
+# 所以結束前主動關掉並刪除所有視窗，最後用 pytest 的實際結果直接結束程序。
+_exit_status = 0
+
+
+def pytest_sessionfinish(session, exitstatus):
+    global _exit_status
+    _exit_status = int(exitstatus)
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+    app = QApplication.instance()
+    if app is None:
+        return
+    for tray in app.findChildren(QSystemTrayIcon):
+        tray.hide()
+    for w in app.topLevelWidgets():
+        for tray in w.findChildren(QSystemTrayIcon):
+            tray.hide()
+        w.close()
+        w.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    app.processEvents()
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_unconfigure(config):
+    import logging
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(_exit_status)

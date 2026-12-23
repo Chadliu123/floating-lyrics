@@ -1152,7 +1152,13 @@ def main():
     app.aboutToQuit.connect(hotkey.unregister)
     app.aboutToQuit.connect(watcher.stop)
     app.aboutToQuit.connect(lambda: save_config(win.cfg))
-    sys.exit(app.exec())
+    code = app.exec()
+    # 主動收尾後直接結束：讓 Python 在結束時自己回收 Qt 視窗，順序不固定，
+    # Windows 上偶爾會在 Qt 的 C++ 解構階段當掉。設定已在 aboutToQuit 存好。
+    win.tray.hide()                     # 不留下「殘影」系統匣圖示
+    import logging
+    logging.shutdown()
+    os._exit(code)
 
 
 if __name__ == "__main__":
