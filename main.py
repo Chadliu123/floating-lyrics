@@ -1090,6 +1090,28 @@ def selftest() -> int:
     return 0 if ok else 1
 
 
+def hard_exit(code: int):
+    """
+    主動收尾後直接結束程序。
+    讓 Python 在結束時自己回收還在的 Qt 視窗與系統匣圖示，回收順序不固定，
+    Windows 上偶爾會在 Qt 的 C++ 解構階段當掉（設定都已存好，但會留下錯誤碼甚至殘影圖示）。
+    """
+    import logging
+    app = QApplication.instance()
+    if app is not None:
+        for w in app.topLevelWidgets():
+            for tray in w.findChildren(QSystemTrayIcon):
+                tray.hide()             # 不留下「殘影」系統匣圖示
+            w.close()
+    logging.shutdown()
+    for f in (sys.stdout, sys.stderr):
+        try:
+            f.flush()
+        except (AttributeError, OSError, ValueError):
+            pass
+    os._exit(code)
+
+
 def already_running() -> bool:
     """
     只允許開一個：同時開兩個會互相覆寫設定與快取、搶同一個快捷鍵。
@@ -1111,7 +1133,7 @@ def main():
     except OSError as e:
         print("記錄檔無法建立：", e)
     if "--selftest" in sys.argv:
-        sys.exit(selftest())
+        hard_exit(selftest())
     if len(sys.argv) >= 4 and sys.argv[1] == "--finish-update":
         # 自動更新的最後一步（由新版 exe 執行）：不開視窗，複製完檔案就重新開啟程式
         sys.exit(updater.finish_update(sys.argv[2], int(sys.argv[3])))
@@ -1152,13 +1174,7 @@ def main():
     app.aboutToQuit.connect(hotkey.unregister)
     app.aboutToQuit.connect(watcher.stop)
     app.aboutToQuit.connect(lambda: save_config(win.cfg))
-    code = app.exec()
-    # 主動收尾後直接結束：讓 Python 在結束時自己回收 Qt 視窗，順序不固定，
-    # Windows 上偶爾會在 Qt 的 C++ 解構階段當掉。設定已在 aboutToQuit 存好。
-    win.tray.hide()                     # 不留下「殘影」系統匣圖示
-    import logging
-    logging.shutdown()
-    os._exit(code)
+    hard_exit(app.exec())               # 設定已在 aboutToQuit 存好
 
 
 if __name__ == "__main__":

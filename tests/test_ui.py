@@ -217,3 +217,23 @@ def test_settings_shows_last_update_check(win):
     win.open_settings()
     assert "上次自動檢查：20" in win._settings.last_check.text()
     win._settings.close()
+
+
+def test_hard_exit_returns_code(tmp_path):
+    """在獨立程序裡建立視窗後呼叫 hard_exit：結束碼要正確傳出，不能當掉"""
+    import os
+    import subprocess  # nosec B404 - 測試只執行本機 Python
+    import sys
+    code = (
+        "import main\n"
+        "from PySide6.QtWidgets import QApplication\n"
+        "app = QApplication([])\n"
+        "class W:\n"
+        "    def get(self): return None\n"
+        "w = main.LyricsWindow(dict(main.DEFAULT_CONFIG), W())\n"
+        "main.hard_exit(7)\n")
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r = subprocess.run([sys.executable, "-c", code], cwd=root, env=env, timeout=60,  # nosec B603
+                       capture_output=True)
+    assert r.returncode == 7, r.stderr.decode(errors="replace")[-500:]
