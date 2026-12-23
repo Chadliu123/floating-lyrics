@@ -113,6 +113,9 @@ class SettingsDialog(QDialog):
                 else f"（首次需下載約 {romaji.DICT_SIZE_MB} MB 詞典）")
         self.romaji = self._check("日文歌詞加註羅馬拼音" + note, c["romaji"], win.toggle_romaji)
         f.addRow(self.romaji)
+        self.hide_fs = self._check("其他程式全螢幕時自動隱藏（遊戲、影片、簡報）", c["hide_fullscreen"],
+                                   lambda on: win.set_cfg("hide_fullscreen", on))
+        f.addRow(self.hide_fs)
 
         # ---------------- 時間 ----------------
         f = self._tab(tabs, "時間")

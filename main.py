@@ -22,6 +22,7 @@ import time
 
 import applog
 import autostart
+import fullscreen
 import build_info
 import updater
 import romaji
@@ -47,6 +48,7 @@ DEFAULT_CONFIG = {
     "romaji": True,                # 日文歌詞加註羅馬拼音
     "fit_bg": True,                # 背景貼合文字寬度（False = 固定為視窗寬度）
     "song_info": 1,                # 歌名列：0 不顯示、1 換歌時顯示幾秒、2 一直顯示
+    "hide_fullscreen": True,       # 其他程式全螢幕（遊戲、影片、簡報）時自動隱藏
     "auto_update": True,           # 自動檢查更新（每 24 小時最多一次，只通知、不自動下載）
     "last_update_check": 0.0,      # 上次自動檢查更新的時間（Unix 秒）
     "notified_version": "",        # 已經通知過的新版本（同一版只通知一次）
@@ -365,6 +367,8 @@ class LyricsWindow(QWidget):
         else:
             cur, roma, nxt, sung = self.compute_lines(np)
             self.target_opacity = 1.0 if np.playing else 0.45   # 暫停 → 變淡
+        if self.fullscreen_active():
+            self.target_opacity = 0.0             # 其他程式全螢幕 → 淡出，離開全螢幕再淡入
 
         # 淡入淡出
         if abs(self.opacity - self.target_opacity) > 0.01:
@@ -391,6 +395,24 @@ class LyricsWindow(QWidget):
             self.update()
         if self._animate_box():
             self.update()
+
+    def fullscreen_active(self) -> bool:
+        """其他程式是否在歌詞所在的螢幕上全螢幕（每 0.5 秒查一次，結果暫存）"""
+        if not self.cfg["hide_fullscreen"]:
+            return False
+        now = time.monotonic()
+        if now - getattr(self, "_fs_at", -1.0) >= 0.5:
+            self._fs_at = now
+            try:
+                own_mon = fullscreen.monitor_of(int(self.winId()))
+                active = fullscreen.is_fullscreen(fullscreen.query_foreground(), os.getpid(), own_mon)
+            except (OSError, AttributeError, ValueError) as e:
+                print("全螢幕偵測失敗：", e)
+                active = False
+            if active != getattr(self, "_fs_active", False):
+                print("[全螢幕] " + ("偵測到全螢幕程式，隱藏歌詞" if active else "離開全螢幕，恢復顯示"))
+            self._fs_active = active
+        return self._fs_active
 
     def compute_info(self, np: NowPlaying | None, cur: str) -> tuple[str, float]:
         """歌名列的文字與透明度"""
@@ -1041,6 +1063,12 @@ def selftest() -> int:
     except OSError as e:
         ok = False
         lines.append(f"Log FAIL: {e!r}")
+    try:   # 全螢幕偵測只記錄結果（CI 機器的前景視窗不固定）
+        fg = fullscreen.query_foreground()
+        lines.append(f"Fullscreen query OK: {fg.cls if fg else None}")
+    except Exception as e:
+        ok = False
+        lines.append(f"Fullscreen query FAIL: {e!r}")
     lines.append(f"Version: {build_info.VERSION} {build_info.COMMIT[:7]} {build_info.BUILD_DATE}")
     try:   # 更新檢查只記錄結果：發布可能正在進行中
         info = updater.check()
