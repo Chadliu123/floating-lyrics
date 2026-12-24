@@ -64,6 +64,9 @@ class _Bridge(QObject):
 
 
 class LyricsPicker(QDialog):
+    FIT_COLS = (3, 4, 5)                # 長度、第一句、歌詞：依內容決定欄寬，其餘欄位平分剩下空間
+    CELL_PAD = 48                       # 儲存格左右邊距 + 排序箭頭（Windows 11 外觀邊距較大）
+
     COLS = ["歌名", "歌手", "專輯", "長度", "第一句", "歌詞"]
 
     def __init__(self, provider: LyricsProvider, np: NowPlaying, on_change, parent: QWidget | None = None):
@@ -118,9 +121,9 @@ class LyricsPicker(QDialog):
         h.setSectionResizeMode(0, QHeaderView.Stretch)
         h.setSectionResizeMode(1, QHeaderView.Stretch)
         h.setSectionResizeMode(2, QHeaderView.Stretch)
-        h.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        h.setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        h.setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        for c in self.FIT_COLS:         # 欄寬由 _fit_columns 依文字計算（使用者仍可拖曳調整）
+            h.setSectionResizeMode(c, QHeaderView.Interactive)
+        self._fit_columns()
         self.table.itemSelectionChanged.connect(self._on_select)
         self.table.cellDoubleClicked.connect(lambda *_: self.apply())
 
@@ -171,6 +174,21 @@ class LyricsPicker(QDialog):
             txt = "目前使用：沒有找到歌詞"
         self.cur_label.setText(txt)
         self.reset_btn.setEnabled(bool(rec and rec.get("pinned")))
+
+    def _fit_columns(self):
+        """
+        自己依文字寬度設定欄寬。Qt 的「依內容調整」沒算到 Windows 11 外觀的儲存格邊距，
+        文字會被截成「4:06（-17…」「…」。
+        """
+        cell_fm = self.table.fontMetrics()
+        head_fm = self.table.horizontalHeader().fontMetrics()
+        for c in self.FIT_COLS:
+            w = head_fm.horizontalAdvance(self.COLS[c])
+            for r in range(self.table.rowCount()):
+                it = self.table.item(r, c)
+                if it is not None:
+                    w = max(w, cell_fm.horizontalAdvance(it.text()))
+            self.table.setColumnWidth(c, w + self.CELL_PAD)
 
     def search(self):
         title, artist = self.title_edit.text().strip(), self.artist_edit.text().strip()
@@ -230,6 +248,7 @@ class LyricsPicker(QDialog):
                 if c == 3 and dur and d and abs(d - dur) > 15:
                     it.setForeground(Qt.gray)   # 長度差很多，多半是別的版本
                 self.table.setItem(r, c, it)
+        self._fit_columns()
         # 只比較長度接近（±3 秒）的版本：同一份音源，前奏卻不同，才值得提醒
         near = [x for x in results if not dur or abs((x.get("duration") or 0) - dur) <= 3]
         firsts = [t for t in (first_line_time(x) for x in near) if t is not None]

@@ -90,6 +90,12 @@ def test_picker_dialog(qapp, tmp_path, monkeypatch):
     dlg._on_results(dlg._seq, res, "")
     assert dlg.table.rowCount() == 2 and dlg.table.item(0, 4).text() == "10.7 秒"
     assert "第一句的時間不同" in dlg.status.text()
+    # 長度、第一句、歌詞欄要完整放得下文字（Windows 11 外觀邊距較大，曾被截成「…」）
+    fm = dlg.table.fontMetrics()
+    for c in dlg.FIT_COLS:
+        for r in range(dlg.table.rowCount()):
+            need = fm.horizontalAdvance(dlg.table.item(r, c).text()) + dlg.CELL_PAD
+            assert dlg.table.columnWidth(c) >= need, (c, dlg.table.item(r, c).text())
     dlg.table.selectRow(0)
     dlg.apply()
     assert p.get("Song", "Art", "", 200).source == "manual" and msgs
