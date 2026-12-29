@@ -244,8 +244,9 @@ GitHub Actions 打包時還會移除用不到的 Qt 元件（軟體 OpenGL、QML
 **打包流程（供應鏈）：**
 - 套件以 `requirements-lock.txt` 固定版本；GitHub Actions 以 commit SHA 固定版本。
 - 每次打包都跑 [bandit](https://github.com/PyCQA/bandit)（程式碼）與 [pip-audit](https://github.com/pypa/pip-audit)（已知漏洞），有問題就中止，不會發布。
-- 打包工作只有唸讀權限；發布工作才有寫入權限，而且不執行任何第三方套件。
-- Dependabot 每週檢查套件與 Actions 的更新。
+- 打包工作只有唯讀權限；發布工作才有寫入權限，而且不執行任何第三方套件。
+- Dependabot 每週檢查套件與 Actions 的更新（同一週的更新合併成一個 PR）。
+- `main` 分支已啟用保護：禁止刪除與強制推送，已發布版本的歷史紀錄無法被覆蓋或改寫。
 
 **驗證下載的檔案：** Releases 頁面有附 zip 的 SHA-256，在 PowerShell 執行以下指令比對：
 
