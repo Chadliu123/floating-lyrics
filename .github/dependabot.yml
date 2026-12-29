@@ -1,11 +1,18 @@
 # Dependabot：每週檢查套件與 GitHub Actions 是否有新版本或安全更新，自動開 PR
+# 同一週的更新合併成一個 PR（pip 一個、GitHub Actions 一個），不會一次冒出好幾個
 version: 2
 updates:
   - package-ecosystem: pip
     directory: /
     schedule:
       interval: weekly
+    groups:
+      pip-packages:
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
